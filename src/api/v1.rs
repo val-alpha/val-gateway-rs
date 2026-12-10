@@ -1,123 +1,96 @@
 use axum::extract::State;
 use axum::http::HeaderMap;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
+use futures_util::StreamExt;
 use rand::Rng;
 use serde_json::{json, Value};
-use sqlx::Row;
+use std::convert::Infallible;
+use std::pin::Pin;
 use std::sync::Arc;
 
+use crate::api::anthropic;
 use crate::auth;
 use crate::error::ApiError;
-use crate::providers::{openai_compat, ChatRequest};
+use crate::providers::{openai_compat, CanonicalEvent, ChatRequest, ChatResponse};
+use crate::router::{self, ResolvedRoute};
 use crate::state::AppState;
+use sqlx::Row;
+
+type EventStream = Pin<
+    Box<
+        dyn futures_util::Stream<Item = Result<CanonicalEvent, crate::providers::ProviderError>>
+            + Send,
+    >,
+>;
 
 fn db_error(e: sqlx::Error) -> ApiError {
     ApiError::internal(format!("database error: {e}"))
 }
 
-fn random_request_id() -> String {
+fn random_request_id(prefix: &str) -> String {
     let bytes: [u8; 6] = rand::thread_rng().gen();
-    hex::encode(bytes)
+    format!("{prefix}-{}", hex::encode(bytes))
 }
 
-/// POST /v1/chat/completions (non-streaming in this phase).
+/// Runs the canonical request against the route's targets in failover order.
 ///
-/// Resolves the requested model name as a route alias, picks the highest
-/// priority enabled target, and forwards to the provider via its adapter.
-pub async fn chat_completions(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(request): Json<ChatRequest>,
-) -> Result<Json<Value>, ApiError> {
-    auth::require_client_key(&state.db, &headers).await?;
-
-    if request.stream {
-        return Err(ApiError::bad_request(
-            "streaming is not supported until phase 3",
-        ));
-    }
-
-    let route = sqlx::query("SELECT id FROM routes WHERE name = ? AND enabled = 1")
-        .bind(&request.model)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(db_error)?
-        .ok_or_else(|| ApiError::not_found(format!("model '{}' not found", request.model)))?;
-    let route_id: i64 = route.get("id");
-
-    let target = sqlx::query(
-        "SELECT rt.upstream_model, p.id AS provider_id, p.adapter_type, p.base_url, p.rotation \
-         FROM route_targets rt \
-         JOIN providers p ON p.id = rt.provider_id \
-         WHERE rt.route_id = ? AND p.enabled = 1 \
-         ORDER BY rt.priority ASC, rt.weight DESC \
-         LIMIT 1",
-    )
-    .bind(route_id)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(db_error)?
-    .ok_or_else(|| ApiError::unavailable("route has no enabled targets"))?;
-
-    let provider_id: i64 = target.get("provider_id");
-    let adapter: String = target.get("adapter_type");
-    let base_url: String = target.get("base_url");
-    let upstream_model: String = target.get("upstream_model");
-    let rotation: String = target.get("rotation");
-
-    if adapter != "openai_compat" {
-        return Err(ApiError::unavailable(format!(
-            "adapter '{adapter}' is not implemented yet"
-        )));
-    }
-
-    let started = std::time::Instant::now();
-    let mut upstream_request = request.clone();
-    upstream_request.model = upstream_model;
-
-    // Try up to three keys from the provider pool; every failed attempt puts
-    // its key into cooldown, so the next pick is always a different key.
+/// Each attempt picks a fresh key from the provider pool; a failed attempt
+/// puts its key into cooldown, so the next pick is always different. Upstream
+/// failures count against the global attempt cap (D11).
+async fn execute_non_stream(
+    state: &AppState,
+    route: &ResolvedRoute,
+    request: &ChatRequest,
+) -> Result<ChatResponse, ApiError> {
     let mut last_failure: Option<String> = None;
-    let response = loop {
-        let pool_key = match state
+
+    for (attempt_index, target) in route.ordered_targets().into_iter().enumerate() {
+        if attempt_index >= router::MAX_ATTEMPTS {
+            break;
+        }
+
+        if target.adapter_type != "openai_compat" {
+            last_failure = Some(format!(
+                "adapter '{}' is not implemented yet",
+                target.adapter_type
+            ));
+            continue;
+        }
+
+        let Some(pool_key) = state
             .pool
-            .select(provider_id, &rotation)
+            .select(target.provider_id, &target.rotation)
             .await
             .map_err(db_error)?
-        {
-            Some(key) => key,
-            None => {
-                let detail = last_failure
-                    .map(|e| format!("; last error: {e}"))
-                    .unwrap_or_default();
-                return Err(ApiError::unavailable(format!(
-                    "all API keys for the provider are cooling down or disabled{detail}"
-                )));
-            }
+        else {
+            last_failure = Some("no available API key for the provider".to_string());
+            continue;
         };
 
-        let key_row = sqlx::query("SELECT encrypted_key FROM api_keys WHERE id = ?")
-            .bind(pool_key.id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(db_error)?
-            .ok_or_else(|| ApiError::internal("pool returned a key that no longer exists"))?;
-        let encrypted_key: String = key_row.get("encrypted_key");
-        let api_key_bytes = crate::crypto::decrypt(&state.config.encryption_key, &encrypted_key)
-            .map_err(|e| ApiError::internal(format!("upstream key decryption failed: {e}")))?;
-        let api_key = String::from_utf8(api_key_bytes)
-            .map_err(|_| ApiError::internal("decrypted upstream key is not valid UTF-8"))?;
+        let Some(api_key) = decrypt_key(state, pool_key.id).await? else {
+            continue;
+        };
 
-        match openai_compat::chat(&state.http, &base_url, &api_key, &upstream_request).await {
+        let mut upstream_request = request.clone();
+        upstream_request.model = target.upstream_model.clone();
+        match openai_compat::chat(&state.http, &target.base_url, &api_key, &upstream_request).await
+        {
             Ok(response) => {
                 state
                     .pool
                     .report_success(pool_key.id)
                     .await
                     .map_err(db_error)?;
-                break response;
+                return Ok(response);
             }
             Err(error) => {
+                tracing::warn!(
+                    provider_id = target.provider_id,
+                    key_id = pool_key.id,
+                    "{error}"
+                );
                 state
                     .pool
                     .report_failure(pool_key.id)
@@ -126,20 +99,159 @@ pub async fn chat_completions(
                 last_failure = Some(error.to_string());
             }
         }
+    }
+
+    Err(exhausted_error(&last_failure))
+}
+
+/// Opens a streaming call with failover up to the first successful event.
+/// The client receives no bytes until an upstream is committed, so a broken
+/// first attempt silently falls over to the next target.
+async fn open_stream(
+    state: &AppState,
+    route: &ResolvedRoute,
+    request: &ChatRequest,
+) -> Result<EventStream, ApiError> {
+    let mut last_failure: Option<String> = None;
+
+    for (attempt_index, target) in route.ordered_targets().into_iter().enumerate() {
+        if attempt_index >= router::MAX_ATTEMPTS {
+            break;
+        }
+
+        if target.adapter_type != "openai_compat" {
+            last_failure = Some(format!(
+                "adapter '{}' is not implemented yet",
+                target.adapter_type
+            ));
+            continue;
+        }
+
+        let Some(pool_key) = state
+            .pool
+            .select(target.provider_id, &target.rotation)
+            .await
+            .map_err(db_error)?
+        else {
+            last_failure = Some("no available API key for the provider".to_string());
+            continue;
+        };
+
+        let Some(api_key) = decrypt_key(state, pool_key.id).await? else {
+            continue;
+        };
+
+        let mut upstream_request = request.clone();
+        upstream_request.model = target.upstream_model.clone();
+        let stream =
+            openai_compat::chat_stream(&state.http, &target.base_url, &api_key, &upstream_request)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(
+                        provider_id = target.provider_id,
+                        key_id = pool_key.id,
+                        "{error}"
+                    );
+                    last_failure = Some(error.to_string());
+                })
+                .ok();
+
+        let Some(mut stream) = stream else { continue };
+
+        // Commit only after the first event proves the upstream is healthy.
+        match stream.next().await {
+            Some(Ok(first)) => {
+                state
+                    .pool
+                    .report_success(pool_key.id)
+                    .await
+                    .map_err(db_error)?;
+                let committed = futures_util::stream::iter(vec![Ok(first)]);
+                return Ok(Box::pin(committed.chain(stream)));
+            }
+            Some(Err(error)) => {
+                state
+                    .pool
+                    .report_failure(pool_key.id)
+                    .await
+                    .map_err(db_error)?;
+                last_failure = Some(error.to_string());
+            }
+            None => {
+                state
+                    .pool
+                    .report_failure(pool_key.id)
+                    .await
+                    .map_err(db_error)?;
+                last_failure = Some("upstream stream closed without events".to_string());
+            }
+        }
+    }
+
+    Err(exhausted_error(&last_failure))
+}
+
+/// Decrypts a key by id; a decryption failure poisons the stored key, so the
+/// attempt is skipped without cooldown (the problem is not the upstream).
+async fn decrypt_key(state: &AppState, key_id: i64) -> Result<Option<String>, ApiError> {
+    let row = sqlx::query("SELECT encrypted_key FROM api_keys WHERE id = ?")
+        .bind(key_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| ApiError::internal("pool returned a key that no longer exists"))?;
+    let encrypted_key: String = row.get("encrypted_key");
+    let bytes = crate::crypto::decrypt(&state.config.encryption_key, &encrypted_key)
+        .map_err(|e| ApiError::internal(format!("upstream key decryption failed: {e}")))?;
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| ApiError::internal("decrypted upstream key is not valid UTF-8"))
+}
+
+fn exhausted_error(last_failure: &Option<String>) -> ApiError {
+    let detail = last_failure
+        .as_deref()
+        .map(|e| format!("; last error: {e}"))
+        .unwrap_or_default();
+    ApiError::unavailable(format!("all targets and keys failed{detail}"))
+}
+
+/// POST /v1/chat/completions (OpenAI format, stream and non-stream).
+pub async fn chat_completions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<ChatRequest>,
+) -> Result<Response, ApiError> {
+    auth::require_client_key(&state.db, &headers).await?;
+
+    let route = router::resolve(&state.db, &request.model).await?;
+    let Some(route) = route else {
+        return Err(ApiError::not_found(format!(
+            "model '{}' not found",
+            request.model
+        )));
     };
+    if route.targets.is_empty() {
+        return Err(ApiError::unavailable("route has no enabled targets"));
+    }
+    let mut request = request;
+    route.apply_system_prompt(&mut request);
+
+    if request.stream {
+        let events = open_stream(&state, &route, &request).await?;
+        let stream = render_openai_stream(request.model.clone(), events);
+        return Ok(Sse::new(stream)
+            .keep_alive(KeepAlive::default())
+            .into_response());
+    }
+
+    let started = std::time::Instant::now();
+    let response = execute_non_stream(&state, &route, &request).await?;
     let latency_ms = started.elapsed().as_millis() as i64;
+    log_served(&request.model, &response, latency_ms);
 
-    tracing::info!(
-        route = %request.model,
-        provider_id,
-        prompt_tokens = response.usage.prompt_tokens,
-        completion_tokens = response.usage.completion_tokens,
-        latency_ms,
-        "chat completion served"
-    );
-
-    let body = json!({
-        "id": format!("chatcmpl-{}", random_request_id()),
+    Ok(Json(json!({
+        "id": random_request_id("chatcmpl"),
         "object": "chat.completion",
         "created": auth::unix_now(),
         "model": request.model,
@@ -153,8 +265,50 @@ pub async fn chat_completions(
             "completion_tokens": response.usage.completion_tokens,
             "total_tokens": response.usage.prompt_tokens + response.usage.completion_tokens,
         }
-    });
-    Ok(Json(body))
+    }))
+    .into_response())
+}
+
+/// POST /v1/messages (Anthropic format, stream and non-stream).
+pub async fn messages(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    auth::require_client_key(&state.db, &headers).await?;
+
+    let mut request = anthropic::parse_request(&body)?;
+    let route = router::resolve(&state.db, &request.model).await?;
+    let Some(route) = route else {
+        return Err(ApiError::not_found(format!(
+            "model '{}' not found",
+            request.model
+        )));
+    };
+    if route.targets.is_empty() {
+        return Err(ApiError::unavailable("route has no enabled targets"));
+    }
+    route.apply_system_prompt(&mut request);
+
+    if request.stream {
+        let events = open_stream(&state, &route, &request).await?;
+        let stream = render_anthropic_stream(request.model.clone(), events);
+        return Ok(Sse::new(stream)
+            .keep_alive(KeepAlive::default())
+            .into_response());
+    }
+
+    let started = std::time::Instant::now();
+    let response = execute_non_stream(&state, &route, &request).await?;
+    let latency_ms = started.elapsed().as_millis() as i64;
+    log_served(&request.model, &response, latency_ms);
+
+    Ok(Json(anthropic::render_response(
+        &request.model,
+        &random_request_id("msg"),
+        &response,
+    ))
+    .into_response())
 }
 
 /// GET /v1/models: lists enabled routes (aliases) in the OpenAI models shape.
@@ -181,4 +335,127 @@ pub async fn list_models(
         .collect();
 
     Ok(Json(json!({"object": "list", "data": data})))
+}
+
+fn log_served(route: &str, response: &ChatResponse, latency_ms: i64) {
+    tracing::info!(
+        route,
+        prompt_tokens = response.usage.prompt_tokens,
+        completion_tokens = response.usage.completion_tokens,
+        latency_ms,
+        "chat completion served"
+    );
+}
+
+fn render_openai_stream(
+    model: String,
+    mut events: EventStream,
+) -> impl futures_util::Stream<Item = Result<Event, Infallible>> {
+    let request_id = random_request_id("chatcmpl");
+    let created = auth::unix_now();
+    async_stream::stream! {
+        let chunk = |delta: Value, finish_reason: Value| {
+            json!({
+                "id": request_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
+            })
+            .to_string()
+        };
+        yield Ok(Event::default().data(chunk(json!({"role": "assistant"}), Value::Null)));
+        while let Some(item) = events.next().await {
+            match item {
+                Ok(CanonicalEvent::Delta { content }) => {
+                    yield Ok(Event::default().data(chunk(json!({"content": content}), Value::Null)));
+                }
+                Ok(CanonicalEvent::Finish { finish_reason, usage }) => {
+                    let mut final_chunk = chunk(json!({}), json!(finish_reason));
+                    if let Some(usage) = usage {
+                        let mut value = serde_json::from_str::<Value>(&final_chunk).expect("valid chunk json");
+                        value["usage"] = json!({
+                            "prompt_tokens": usage.prompt_tokens,
+                            "completion_tokens": usage.completion_tokens,
+                        });
+                        final_chunk = value.to_string();
+                    }
+                    yield Ok(Event::default().data(final_chunk));
+                    yield Ok(Event::default().data("[DONE]"));
+                    break;
+                }
+                Err(error) => {
+                    yield Ok(Event::default().data(
+                        json!({"error": {"message": error.to_string()}}).to_string(),
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn render_anthropic_stream(
+    model: String,
+    mut events: EventStream,
+) -> impl futures_util::Stream<Item = Result<Event, Infallible>> {
+    let request_id = random_request_id("msg");
+    async_stream::stream! {
+        let event = |name: &str, data: Value| Ok(Event::default().event(name).data(data.to_string()));
+        yield event("message_start", json!({
+            "type": "message_start",
+            "message": {
+                "id": request_id, "type": "message", "role": "assistant", "model": model,
+                "content": [], "stop_sequence": Value::Null,
+                "usage": {"input_tokens": 0, "output_tokens": 0}
+            }
+        }));
+        yield event("content_block_start", json!({
+            "type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""}
+        }));
+
+        let mut input_tokens: u64 = 0;
+        let mut output_tokens: u64 = 0;
+        let mut stop_reason = "end_turn";
+        let mut upstream_failed = false;
+
+        while let Some(item) = events.next().await {
+            match item {
+                Ok(CanonicalEvent::Delta { content }) => {
+                    yield event("content_block_delta", json!({
+                        "type": "content_block_delta", "index": 0,
+                        "delta": {"type": "text_delta", "text": content}
+                    }));
+                }
+                Ok(CanonicalEvent::Finish { finish_reason, usage }) => {
+                    stop_reason = anthropic::map_stop_reason(&finish_reason);
+                    if let Some(usage) = usage {
+                        input_tokens = usage.prompt_tokens;
+                        output_tokens = usage.completion_tokens;
+                    }
+                    break;
+                }
+                Err(error) => {
+                    yield event("error", json!({
+                        "type": "error",
+                        "error": {"type": "upstream_error", "message": error.to_string()}
+                    }));
+                    upstream_failed = true;
+                    break;
+                }
+            }
+        }
+
+        if !upstream_failed {
+            yield event("content_block_stop", json!({"type": "content_block_stop", "index": 0}));
+            yield event("message_delta", json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": stop_reason, "stop_sequence": Value::Null},
+                "usage": {"output_tokens": output_tokens}
+            }));
+            yield event("message_stop", json!({"type": "message_stop"}));
+        }
+        let _ = input_tokens;
+    }
 }

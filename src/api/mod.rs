@@ -1,3 +1,4 @@
+pub mod anthropic;
 pub mod v1;
 
 use axum::Json;

@@ -6,6 +6,7 @@ mod db;
 mod error;
 mod keys;
 mod providers;
+mod router;
 mod state;
 
 use axum::routing::{get, post};
@@ -27,6 +28,7 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/healthz", get(api::health))
         .route("/v1/chat/completions", post(api::v1::chat_completions))
+        .route("/v1/messages", post(api::v1::messages))
         .route("/v1/models", get(api::v1::list_models))
         .with_state(state);
 

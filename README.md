@@ -13,9 +13,9 @@ SQLite storage, AES-256-GCM encrypted upstream keys, admin REST API and a small 
 Work in progress. See the plan phases below.
 
 - [x] Project skeleton
-- [ ] Phase 1: Axum skeleton, database, config, client-key auth, OpenAI-compatible provider (non-streaming)
-- [ ] Phase 2: Key pool (rotation, cooldown backoff, key encryption)
-- [ ] Phase 3: Router (aliases, failover, load balancing, per-route system prompts, streaming)
+- [x] Phase 1: Axum skeleton, database, config, client-key auth, OpenAI-compatible provider (non-streaming)
+- [x] Phase 2: Key pool (rotation, cooldown backoff, key encryption)
+- [x] Phase 3: Router (aliases, failover, load balancing, per-route system prompts, streaming)
 - [ ] Phase 4: Anthropic and Gemini adapters
 - [ ] Phase 5: Prompt caching support (pass-through, session affinity, cache token logging)
 - [ ] Phase 6: Usage logging and cost estimation

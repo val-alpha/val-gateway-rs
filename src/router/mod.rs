@@ -1,0 +1,285 @@
+use std::collections::BTreeMap;
+
+use rand::Rng;
+use sqlx::{Row, SqlitePool};
+
+use crate::error::ApiError;
+use crate::providers::{ChatMessage, ChatRequest};
+
+/// Maximum total attempts across targets and keys for one client request (D11).
+pub const MAX_ATTEMPTS: usize = 3;
+
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub provider_id: i64,
+    pub adapter_type: String,
+    pub base_url: String,
+    pub rotation: String,
+    pub upstream_model: String,
+    pub priority: i64,
+    pub weight: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemPromptMode {
+    Off,
+    Prepend,
+    Replace,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // id and name are surfaced by admin endpoints and logging in later phases
+pub struct ResolvedRoute {
+    pub id: i64,
+    pub name: String,
+    pub system_prompt: String,
+    pub system_prompt_mode: SystemPromptMode,
+    pub targets: Vec<Target>,
+}
+
+impl ResolvedRoute {
+    /// Targets in failover order: priority ascending; within the same priority,
+    /// targets are shuffled with probability proportional to their weight (D11).
+    pub fn ordered_targets(&self) -> Vec<Target> {
+        let mut groups: BTreeMap<i64, Vec<Target>> = BTreeMap::new();
+        for target in &self.targets {
+            groups
+                .entry(target.priority)
+                .or_default()
+                .push(target.clone());
+        }
+        let mut ordered = Vec::with_capacity(self.targets.len());
+        for (_, mut group) in groups {
+            while !group.is_empty() {
+                let total: i64 = group.iter().map(|t| t.weight.max(1)).sum();
+                let mut pick = rand::thread_rng().gen_range(0..total.max(1));
+                let mut index = group.len() - 1;
+                for (i, target) in group.iter().enumerate() {
+                    pick -= target.weight.max(1);
+                    if pick < 0 {
+                        index = i;
+                        break;
+                    }
+                }
+                ordered.push(group.remove(index));
+            }
+        }
+        ordered
+    }
+
+    /// Applies the route's system prompt to the canonical request (D7).
+    pub fn apply_system_prompt(&self, request: &mut ChatRequest) {
+        let route_prompt = self.system_prompt.trim();
+        if self.system_prompt_mode == SystemPromptMode::Off || route_prompt.is_empty() {
+            return;
+        }
+        let client_system: String = request
+            .messages
+            .iter()
+            .filter(|m| m.role == "system")
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        request.messages.retain(|m| m.role != "system");
+
+        let combined = match self.system_prompt_mode {
+            SystemPromptMode::Off => unreachable!("checked above"),
+            SystemPromptMode::Replace => route_prompt.to_string(),
+            SystemPromptMode::Prepend => {
+                if client_system.is_empty() {
+                    route_prompt.to_string()
+                } else {
+                    format!("{route_prompt}\n\n{client_system}")
+                }
+            }
+        };
+        request.messages.insert(
+            0,
+            ChatMessage {
+                role: "system".to_string(),
+                content: combined,
+            },
+        );
+    }
+}
+
+/// Resolves a model alias to its enabled route with all enabled targets.
+pub async fn resolve(pool: &SqlitePool, alias: &str) -> Result<Option<ResolvedRoute>, ApiError> {
+    let route = sqlx::query(
+        "SELECT id, name, system_prompt, system_prompt_mode FROM routes WHERE name = ? AND enabled = 1",
+    )
+    .bind(alias)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ApiError::internal(format!("database error: {e}")))?
+    .ok_or_else(|| ApiError::not_found(format!("model '{alias}' not found")))?;
+
+    let id: i64 = route.get("id");
+    let mode: String = route.get("system_prompt_mode");
+    let system_prompt_mode = match mode.as_str() {
+        "prepend" => SystemPromptMode::Prepend,
+        "replace" => SystemPromptMode::Replace,
+        _ => SystemPromptMode::Off,
+    };
+
+    let targets = sqlx::query_as::<_, TargetRow>(
+        "SELECT p.id AS provider_id, p.adapter_type, p.base_url, p.rotation, \
+                rt.upstream_model, rt.priority, rt.weight \
+         FROM route_targets rt \
+         JOIN providers p ON p.id = rt.provider_id \
+         WHERE rt.route_id = ? AND p.enabled = 1 \
+         ORDER BY rt.priority ASC, rt.weight DESC",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ApiError::internal(format!("database error: {e}")))?
+    .into_iter()
+    .map(|row| Target {
+        provider_id: row.provider_id,
+        adapter_type: row.adapter_type,
+        base_url: row.base_url,
+        rotation: row.rotation,
+        upstream_model: row.upstream_model,
+        priority: row.priority,
+        weight: row.weight,
+    })
+    .collect();
+
+    Ok(Some(ResolvedRoute {
+        id,
+        name: route.get("name"),
+        system_prompt: route.get("system_prompt"),
+        system_prompt_mode,
+        targets,
+    }))
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct TargetRow {
+    provider_id: i64,
+    adapter_type: String,
+    base_url: String,
+    rotation: String,
+    upstream_model: String,
+    priority: i64,
+    weight: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(provider_id: i64, priority: i64, weight: i64) -> Target {
+        Target {
+            provider_id,
+            adapter_type: "openai_compat".to_string(),
+            base_url: "https://example.test/v1".to_string(),
+            rotation: "round_robin".to_string(),
+            upstream_model: format!("model-{provider_id}"),
+            priority,
+            weight,
+        }
+    }
+
+    fn route(mode: SystemPromptMode, prompt: &str) -> ResolvedRoute {
+        ResolvedRoute {
+            id: 1,
+            name: "test".to_string(),
+            system_prompt: prompt.to_string(),
+            system_prompt_mode: mode,
+            targets: vec![],
+        }
+    }
+
+    fn request(messages: Vec<(&str, &str)>) -> ChatRequest {
+        ChatRequest {
+            model: "test".to_string(),
+            messages: messages
+                .into_iter()
+                .map(|(role, content)| ChatMessage {
+                    role: role.to_string(),
+                    content: content.to_string(),
+                })
+                .collect(),
+            stream: false,
+            max_tokens: None,
+            temperature: None,
+        }
+    }
+
+    #[test]
+    fn ordered_targets_respects_priority() {
+        let r = ResolvedRoute {
+            targets: vec![target(1, 2, 1), target(2, 1, 1), target(3, 2, 1)],
+            ..route(SystemPromptMode::Off, "")
+        };
+        let ordered = r.ordered_targets();
+        assert_eq!(ordered[0].provider_id, 2);
+        let rest: Vec<i64> = ordered[1..].iter().map(|t| t.provider_id).collect();
+        assert!(rest.contains(&1) && rest.contains(&3));
+    }
+
+    #[test]
+    fn ordered_targets_is_a_permutation_within_priority() {
+        let r = ResolvedRoute {
+            targets: (0..6).map(|i| target(i, 1, 1)).collect(),
+            ..route(SystemPromptMode::Off, "")
+        };
+        let mut ordered = r.ordered_targets();
+        ordered.sort_by_key(|t| t.provider_id);
+        assert_eq!(
+            ordered.iter().map(|t| t.provider_id).collect::<Vec<_>>(),
+            (0..6).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn system_prompt_off_keeps_request() {
+        let mut req = request(vec![("system", "client rules"), ("user", "hi")]);
+        route(SystemPromptMode::Off, "route prompt").apply_system_prompt(&mut req);
+        assert_eq!(req.messages.len(), 2);
+        assert_eq!(req.messages[0].content, "client rules");
+    }
+
+    #[test]
+    fn system_prompt_replace_swaps_system_message() {
+        let mut req = request(vec![("system", "client rules"), ("user", "hi")]);
+        route(SystemPromptMode::Replace, "route prompt").apply_system_prompt(&mut req);
+        assert_eq!(req.messages.len(), 2);
+        assert_eq!(req.messages[0].role, "system");
+        assert_eq!(req.messages[0].content, "route prompt");
+        assert_eq!(req.messages[1].role, "user");
+    }
+
+    #[test]
+    fn system_prompt_prepend_keeps_client_rules_after_route_prompt() {
+        let mut req = request(vec![("system", "client rules"), ("user", "hi")]);
+        route(SystemPromptMode::Prepend, "route prompt").apply_system_prompt(&mut req);
+        assert_eq!(req.messages.len(), 2);
+        assert_eq!(req.messages[0].content, "route prompt\n\nclient rules");
+    }
+
+    #[test]
+    fn system_prompt_prepend_inserts_when_client_has_none() {
+        let mut req = request(vec![("user", "hi")]);
+        route(SystemPromptMode::Prepend, "route prompt").apply_system_prompt(&mut req);
+        assert_eq!(req.messages.len(), 2);
+        assert_eq!(req.messages[0].content, "route prompt");
+        assert_eq!(req.messages[1].role, "user");
+    }
+
+    #[test]
+    fn system_prompt_empty_is_ignored_in_every_mode() {
+        for mode in [
+            SystemPromptMode::Off,
+            SystemPromptMode::Prepend,
+            SystemPromptMode::Replace,
+        ] {
+            let mut req = request(vec![("system", "client rules"), ("user", "hi")]);
+            route(mode, "   ").apply_system_prompt(&mut req);
+            assert_eq!(req.messages.len(), 2);
+            assert_eq!(req.messages[0].content, "client rules");
+        }
+    }
+}

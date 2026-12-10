@@ -1,4 +1,5 @@
 pub mod openai_compat;
+pub mod sse;
 
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +33,18 @@ pub struct ChatResponse {
     pub content: String,
     pub finish_reason: String,
     pub usage: Usage,
+}
+
+/// Canonical streaming event emitted by every adapter's stream.
+#[derive(Debug, Clone)]
+pub enum CanonicalEvent {
+    Delta {
+        content: String,
+    },
+    Finish {
+        finish_reason: String,
+        usage: Option<Usage>,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]

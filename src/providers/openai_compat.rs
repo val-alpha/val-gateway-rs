@@ -1,6 +1,10 @@
+use futures_util::Stream;
+use futures_util::StreamExt;
 use serde_json::{json, Value};
+use std::pin::Pin;
 
-use super::{ChatRequest, ChatResponse, ProviderError, Usage};
+use super::sse::SseDecoder;
+use super::{CanonicalEvent, ChatRequest, ChatResponse, ProviderError, Usage};
 
 /// Calls an OpenAI-compatible upstream (`POST {base_url}/chat/completions`, non-streaming).
 pub async fn chat(
@@ -66,6 +70,106 @@ pub fn parse_response(text: &str) -> Result<ChatResponse, ProviderError> {
     })
 }
 
+/// Opens a streaming call to an OpenAI-compatible upstream and returns a
+/// canonical event stream. Dropping the returned stream drops the upstream
+/// request, which is how client disconnects propagate (D14a).
+pub async fn chat_stream(
+    http: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    request: &ChatRequest,
+) -> Result<Pin<Box<dyn Stream<Item = Result<CanonicalEvent, ProviderError>> + Send>>, ProviderError>
+{
+    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let body = json!({
+        "model": request.model,
+        "messages": request.messages,
+        "max_tokens": request.max_tokens,
+        "temperature": request.temperature,
+        "stream": true,
+    });
+
+    let response = http
+        .post(&url)
+        .bearer_auth(api_key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(map_reqwest_error)?;
+
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        let text = response.text().await.unwrap_or_default();
+        return Err(ProviderError::Http {
+            status,
+            message: summarize_error(&text),
+        });
+    }
+
+    Ok(Box::pin(event_stream(response)))
+}
+
+fn event_stream(
+    response: reqwest::Response,
+) -> impl Stream<Item = Result<CanonicalEvent, ProviderError>> {
+    let mut bytes = response.bytes_stream();
+    let mut decoder = SseDecoder::new();
+    let mut finish_reason: Option<String> = None;
+    let mut usage: Option<Usage> = None;
+
+    async_stream::stream! {
+        loop {
+            if let Some(data) = decoder.next_data() {
+                if data == "[DONE]" {
+                    yield Ok(CanonicalEvent::Finish {
+                        finish_reason: finish_reason.take().unwrap_or_else(|| "stop".to_string()),
+                        usage: usage.take(),
+                    });
+                    break;
+                }
+                match serde_json::from_str::<Value>(&data) {
+                    Ok(value) => {
+                        if let Some(content) = value["choices"][0]["delta"]["content"].as_str() {
+                            if !content.is_empty() {
+                                yield Ok(CanonicalEvent::Delta { content: content.to_string() });
+                            }
+                        }
+                        if let Some(reason) = value["choices"][0]["finish_reason"].as_str() {
+                            finish_reason.get_or_insert_with(|| reason.to_string());
+                        }
+                        if value["usage"].is_object() {
+                            usage = Some(Usage {
+                                prompt_tokens: value["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+                                completion_tokens: value["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        yield Err(ProviderError::Network(format!("invalid JSON from upstream: {e}")));
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            match bytes.next().await {
+                Some(Ok(chunk)) => decoder.push(&chunk),
+                Some(Err(e)) => {
+                    yield Err(ProviderError::Network(e.to_string()));
+                    break;
+                }
+                None => {
+                    yield Ok(CanonicalEvent::Finish {
+                        finish_reason: finish_reason.take().unwrap_or_else(|| "stop".to_string()),
+                        usage: usage.take(),
+                    });
+                    break;
+                }
+            }
+        }
+    }
+}
+
 fn map_reqwest_error(error: reqwest::Error) -> ProviderError {
     if error.is_timeout() {
         ProviderError::Timeout
@@ -86,6 +190,7 @@ fn summarize_error(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
 
     #[test]
     fn parses_standard_response() {
@@ -131,5 +236,71 @@ mod tests {
     #[test]
     fn summarize_falls_back_to_raw_text() {
         assert_eq!(summarize_error("plain failure"), "plain failure");
+    }
+
+    async fn collect_events(chunks: &[&[u8]]) -> Vec<CanonicalEvent> {
+        let mut body = Vec::new();
+        for chunk in chunks {
+            body.extend_from_slice(chunk);
+        }
+        let response = http::Response::builder().status(200).body(body).unwrap();
+        let response = reqwest::Response::from(response);
+        let mut stream = Box::pin(event_stream(response));
+        let mut events = Vec::new();
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(event) => events.push(event),
+                Err(e) => panic!("unexpected provider error: {e}"),
+            }
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn streams_deltas_and_single_finish() {
+        let events = collect_events(&[
+            b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n",
+            b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+            b"data: [DONE]\n\n",
+        ])
+        .await;
+
+        let contents: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                CanonicalEvent::Delta { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(contents, vec!["Hel", "lo"]);
+
+        let finishes: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, CanonicalEvent::Finish { .. }))
+            .collect();
+        assert_eq!(finishes.len(), 1);
+        match &finishes[0] {
+            CanonicalEvent::Finish {
+                finish_reason,
+                usage,
+            } => {
+                assert_eq!(finish_reason, "stop");
+                let usage = usage.as_ref().unwrap();
+                assert_eq!(usage.prompt_tokens, 3);
+                assert_eq!(usage.completion_tokens, 2);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_close_without_done_still_finishes() {
+        let events =
+            collect_events(&[b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"]).await;
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[1], CanonicalEvent::Finish { .. }));
     }
 }
