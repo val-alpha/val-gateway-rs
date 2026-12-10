@@ -938,6 +938,70 @@ pub async fn usage_logs(
     Ok(Json(json!({"logs": logs})))
 }
 
+// ------------------------------------------------------------ model prices
+
+/// GET /admin/model-prices: configured per-model pricing used for cost
+/// estimation (per million tokens).
+pub async fn list_model_prices(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers)?;
+
+    let rows = sqlx::query(
+        "SELECT model, input_per_million, output_per_million, cached_input_per_million          FROM model_prices ORDER BY model",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(db_error)?;
+
+    let prices: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            json!({
+                "model": row.get::<String, _>("model"),
+                "input_per_million": row.get::<f64, _>("input_per_million"),
+                "output_per_million": row.get::<f64, _>("output_per_million"),
+                "cached_input_per_million": row.get::<Option<f64>, _>("cached_input_per_million"),
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({"prices": prices})))
+}
+
+/// POST /admin/model-prices: upserts pricing for one model.
+pub async fn set_model_price(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers)?;
+
+    let model = required_string(&body, "model")?;
+    let input = optional_f64(&body, "input_per_million")?
+        .ok_or_else(|| ApiError::bad_request("input_per_million is required"))?;
+    let output = optional_f64(&body, "output_per_million")?
+        .ok_or_else(|| ApiError::bad_request("output_per_million is required"))?;
+    if input < 0.0 || output < 0.0 {
+        return Err(ApiError::bad_request("prices must not be negative"));
+    }
+    let cached = optional_f64(&body, "cached_input_per_million")?;
+
+    sqlx::query(
+        "INSERT INTO model_prices (model, input_per_million, output_per_million, cached_input_per_million)          VALUES (?, ?, ?, ?)          ON CONFLICT(model) DO UPDATE SET              input_per_million = excluded.input_per_million,              output_per_million = excluded.output_per_million,              cached_input_per_million = excluded.cached_input_per_million,              updated_at = datetime('now')",
+    )
+    .bind(&model)
+    .bind(input)
+    .bind(output)
+    .bind(cached)
+    .execute(&state.db)
+    .await
+    .map_err(db_error)?;
+
+    Ok(Json(json!({"model": model})))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1426,6 +1490,44 @@ mod tests {
         )
         .await;
         assert!(matches!(rejected, Err(ApiError::Internal(_))));
+    }
+
+    #[tokio::test]
+    async fn model_prices_upsert_and_list() {
+        let state = app_state().await;
+        let headers = admin_headers();
+
+        let body = json!({"model": "gpt-x", "input_per_million": 3.0, "output_per_million": 15.0,
+                          "cached_input_per_million": 0.3});
+        let _ = set_model_price(state_of(&state), headers.clone(), Json(body.clone()))
+            .await
+            .unwrap();
+        let mut updated = body.clone();
+        updated["input_per_million"] = json!(4.0);
+        updated["cached_input_per_million"] = json!(Value::Null);
+        let _ = set_model_price(state_of(&state), headers.clone(), Json(updated)).await;
+
+        let listed = list_model_prices(state_of(&state), headers).await.unwrap();
+        let prices = listed.0["prices"].as_array().unwrap();
+        assert_eq!(prices.len(), 1);
+        assert_eq!(prices[0]["model"], "gpt-x");
+        assert_eq!(prices[0]["input_per_million"], 4.0);
+        assert_eq!(prices[0]["output_per_million"], 15.0);
+        assert!(prices[0]["cached_input_per_million"].is_null());
+    }
+
+    #[tokio::test]
+    async fn model_price_with_negative_value_is_rejected() {
+        let state = app_state().await;
+        let rejected = set_model_price(
+            state_of(&state),
+            admin_headers(),
+            Json(json!({"model": "m", "input_per_million": -1.0, "output_per_million": 1.0})),
+        )
+        .await;
+        assert!(
+            matches!(rejected, Err(ApiError::BadRequest(message)) if message.contains("negative"))
+        );
     }
 
     #[tokio::test]

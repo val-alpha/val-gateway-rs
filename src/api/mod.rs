@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod anthropic;
 pub mod v1;
+pub mod web;
 
 use axum::Json;
 use serde_json::json;

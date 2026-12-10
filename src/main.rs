@@ -72,6 +72,52 @@ async fn main() -> anyhow::Result<()> {
         .route("/admin/usage/summary", get(api::admin::usage_summary))
         .route("/admin/usage/top-models", get(api::admin::usage_top_models))
         .route("/admin/usage/logs", get(api::admin::usage_logs))
+        .route(
+            "/admin/model-prices",
+            get(api::admin::list_model_prices).post(api::admin::set_model_price),
+        )
+        .route("/assets/admin.css", get(api::web::stylesheet))
+        .route("/admin/ui", get(api::web::dashboard))
+        .route(
+            "/admin/ui/login",
+            get(api::web::login_form).post(api::web::login),
+        )
+        .route("/admin/ui/logout", post(api::web::logout))
+        .route(
+            "/admin/ui/providers/create",
+            post(api::web::create_provider),
+        )
+        .route(
+            "/admin/ui/providers/{id}/toggle",
+            post(api::web::toggle_provider),
+        )
+        .route(
+            "/admin/ui/providers/{id}/delete",
+            post(api::web::delete_provider),
+        )
+        .route("/admin/ui/keys/create", post(api::web::create_key))
+        .route("/admin/ui/keys/{id}/delete", post(api::web::delete_key))
+        .route("/admin/ui/routes/create", post(api::web::create_route))
+        .route("/admin/ui/routes/{id}/toggle", post(api::web::toggle_route))
+        .route("/admin/ui/routes/{id}/delete", post(api::web::delete_route))
+        .route("/admin/ui/targets/create", post(api::web::create_target))
+        .route(
+            "/admin/ui/targets/{id}/delete",
+            post(api::web::delete_target),
+        )
+        .route(
+            "/admin/ui/client-keys/create",
+            post(api::web::create_client_key),
+        )
+        .route(
+            "/admin/ui/client-keys/{id}/toggle",
+            post(api::web::toggle_client_key),
+        )
+        .route(
+            "/admin/ui/client-keys/{id}/delete",
+            post(api::web::delete_client_key),
+        )
+        .route("/admin/ui/prices/set", post(api::web::set_price))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;

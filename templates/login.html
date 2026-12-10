@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in - val-gateway-rs</title>
+  <link rel="stylesheet" href="/assets/admin.css">
+</head>
+<body class="center-page">
+  <main class="card card-narrow">
+    <h1>val-gateway-rs</h1>
+    <p class="muted">Enter the admin token to manage the gateway.</p>
+    <form method="post" action="/admin/ui/login">
+      <label for="token">Admin token</label>
+      <input id="token" name="token" type="password" autocomplete="current-password" required>
+      <button type="submit" class="btn btn-primary">Sign in</button>
+    </form>
+  </main>
+</body>
+</html>

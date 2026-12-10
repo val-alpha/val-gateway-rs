@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Admin - val-gateway-rs</title>
+  <link rel="stylesheet" href="/assets/admin.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1>val-gateway-rs <span class="muted">admin</span></h1>
+    <nav>
+      <a href="#usage">Usage</a>
+      <a href="#providers">Providers</a>
+      <a href="#keys">Keys</a>
+      <a href="#routes">Routes</a>
+      <a href="#client-keys">Client keys</a>
+      <a href="#prices">Prices</a>
+      <form method="post" action="/admin/ui/logout" class="inline-form">
+        <button type="submit" class="btn btn-ghost">Sign out</button>
+      </form>
+    </nav>
+  </header>
+
+  <main class="container">
+
+    <section id="usage" class="card">
+      <h2>Usage today <span class="muted small">{{ today }} (UTC)</span></h2>
+      <div class="kpi-strip">
+        <div class="kpi"><span class="kpi-label">Requests</span><span class="kpi-value">{{ totals.requests }}</span></div>
+        <div class="kpi"><span class="kpi-label">Prompt tokens</span><span class="kpi-value">{{ totals.prompt_tokens }}</span></div>
+        <div class="kpi"><span class="kpi-label">Completion tokens</span><span class="kpi-value">{{ totals.completion_tokens }}</span></div>
+        <div class="kpi"><span class="kpi-label">Cache read</span><span class="kpi-value">{{ totals.cache_read_tokens }}</span></div>
+        <div class="kpi"><span class="kpi-label">Cache hit rate</span><span class="kpi-value">{{ totals.cache_hit_rate }}</span></div>
+        <div class="kpi"><span class="kpi-label">Cost</span><span class="kpi-value">{{ totals.cost }}</span></div>
+      </div>
+      {% if usage.is_empty() %}
+        <p class="muted">No requests logged today.</p>
+      {% else %}
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Model</th><th>Requests</th><th>Prompt</th><th>Completion</th><th>Cache read</th><th>Hit rate</th><th>Cost</th></tr></thead>
+            <tbody>
+            {% for row in usage %}
+              <tr>
+                <td class="mono">{{ row.model }}</td>
+                <td>{{ row.requests }}</td>
+                <td>{{ row.prompt_tokens }}</td>
+                <td>{{ row.completion_tokens }}</td>
+                <td>{{ row.cache_read_tokens }}</td>
+                <td>{{ row.cache_hit_rate }}</td>
+                <td>{{ row.cost }}</td>
+              </tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% endif %}
+    </section>
+
+    <section id="providers" class="card">
+      <h2>Providers</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Name</th><th>Adapter</th><th>Base URL</th><th>Rotation</th><th>Keys</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody>
+          {% for provider in providers %}
+            <tr>
+              <td>{{ provider.name }}</td>
+              <td><span class="badge">{{ provider.adapter_type }}</span></td>
+              <td class="mono small-text">{{ provider.base_url }}</td>
+              <td>{{ provider.rotation }}</td>
+              <td>{{ provider.key_count }}</td>
+              <td>{% if provider.enabled %}<span class="badge badge-ok">enabled</span>{% else %}<span class="badge badge-off">disabled</span>{% endif %}</td>
+              <td class="actions">
+                <form method="post" action="/admin/ui/providers/{{ provider.id }}/toggle" class="inline-form">
+                  <button type="submit" class="btn btn-small">{% if provider.enabled %}Disable{% else %}Enable{% endif %}</button>
+                </form>
+                <form method="post" action="/admin/ui/providers/{{ provider.id }}/delete" class="inline-form">
+                  <button type="submit" class="btn btn-small btn-danger">Delete</button>
+                </form>
+              </td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <details class="add-panel">
+        <summary>Add provider</summary>
+        <form method="post" action="/admin/ui/providers/create" class="grid-form">
+          <div><label for="prov-name">Name</label><input id="prov-name" name="name" required></div>
+          <div>
+            <label for="prov-adapter">Adapter</label>
+            <select id="prov-adapter" name="adapter_type">
+              <option value="openai_compat">openai_compat</option>
+              <option value="anthropic">anthropic</option>
+              <option value="gemini">gemini</option>
+            </select>
+          </div>
+          <div><label for="prov-url">Base URL</label><input id="prov-url" name="base_url" placeholder="https://api.example.com/v1" required></div>
+          <div>
+            <label for="prov-rotation">Rotation</label>
+            <select id="prov-rotation" name="rotation">
+              <option value="round_robin">round_robin</option>
+              <option value="weighted">weighted</option>
+              <option value="least_used">least_used</option>
+            </select>
+          </div>
+          <div class="form-submit"><button type="submit" class="btn btn-primary">Create</button></div>
+        </form>
+      </details>
+    </section>
+
+    <section id="keys" class="card">
+      <h2>Upstream keys</h2>
+      {% if keys.is_empty() %}
+        <p class="muted">No upstream keys yet.</p>
+      {% else %}
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>ID</th><th>Provider</th><th>Weight</th><th>Status</th><th>Requests</th><th>Errors</th><th>Actions</th></tr></thead>
+            <tbody>
+            {% for key in keys %}
+              <tr>
+                <td class="mono">{{ key.id }}</td>
+                <td>{{ key.provider_name }}</td>
+                <td>{{ key.weight }}</td>
+                <td>{% if key.cooling_down %}<span class="badge badge-warn">cooldown</span>{% elif key.status == "disabled" %}<span class="badge badge-off">disabled</span>{% else %}<span class="badge badge-ok">active</span>{% endif %}</td>
+                <td>{{ key.total_requests }}</td>
+                <td>{{ key.total_errors }}</td>
+                <td class="actions">
+                  <form method="post" action="/admin/ui/keys/{{ key.id }}/delete" class="inline-form">
+                    <button type="submit" class="btn btn-small btn-danger">Delete</button>
+                  </form>
+                </td>
+              </tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% endif %}
+      <details class="add-panel">
+        <summary>Add key</summary>
+        <form method="post" action="/admin/ui/keys/create" class="grid-form">
+          <div>
+            <label for="key-provider-id">Provider</label>
+            <select id="key-provider-id" name="provider_id">
+              {% for option in provider_options %}<option value="{{ option.id }}">{{ option.label }}</option>{% endfor %}
+            </select>
+          </div>
+          <div><label for="key-api">API key</label><input id="key-api" name="api_key" required></div>
+          <div><label for="key-weight">Weight</label><input id="key-weight" name="weight" type="number" min="1" value="1"></div>
+          <div class="form-submit"><button type="submit" class="btn btn-primary">Add</button></div>
+        </form>
+      </details>
+    </section>
+
+    <section id="routes" class="card">
+      <h2>Routes</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Name</th><th>Prompt mode</th><th>System prompt</th><th>Targets</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody>
+          {% for route in routes %}
+            <tr>
+              <td>{{ route.name }}</td>
+              <td><span class="badge">{{ route.system_prompt_mode }}</span></td>
+              <td class="small-text">{{ route.system_prompt }}</td>
+              <td>
+                <ul class="target-list">
+                {% for target in route.targets %}
+                  <li class="mono small-text">{{ target.provider_name }}:{{ target.upstream_model }} (p{{ target.priority }}/w{{ target.weight }})
+                    <form method="post" action="/admin/ui/targets/{{ target.id }}/delete" class="inline-form">
+                      <button type="submit" class="btn btn-tiny btn-danger" aria-label="Delete target {{ target.id }}">x</button>
+                    </form>
+                  </li>
+                {% endfor %}
+                </ul>
+              </td>
+              <td>{% if route.enabled %}<span class="badge badge-ok">enabled</span>{% else %}<span class="badge badge-off">disabled</span>{% endif %}</td>
+              <td class="actions">
+                <form method="post" action="/admin/ui/routes/{{ route.id }}/toggle" class="inline-form">
+                  <button type="submit" class="btn btn-small">{% if route.enabled %}Disable{% else %}Enable{% endif %}</button>
+                </form>
+                <form method="post" action="/admin/ui/routes/{{ route.id }}/delete" class="inline-form">
+                  <button type="submit" class="btn btn-small btn-danger">Delete</button>
+                </form>
+              </td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <details class="add-panel">
+        <summary>Add route</summary>
+        <form method="post" action="/admin/ui/routes/create" class="grid-form">
+          <div><label for="route-name">Name (alias)</label><input id="route-name" name="name" required></div>
+          <div>
+            <label for="route-mode">Prompt mode</label>
+            <select id="route-mode" name="system_prompt_mode">
+              <option value="off">off</option>
+              <option value="prepend">prepend</option>
+              <option value="replace">replace</option>
+            </select>
+          </div>
+          <div class="span-2"><label for="route-prompt">System prompt</label><input id="route-prompt" name="system_prompt"></div>
+          <div class="form-submit"><button type="submit" class="btn btn-primary">Create</button></div>
+        </form>
+      </details>
+      <details class="add-panel">
+        <summary>Add target</summary>
+        <form method="post" action="/admin/ui/targets/create" class="grid-form">
+          <div>
+            <label for="target-route">Route</label>
+            <select id="target-route" name="route_id">
+              {% for option in route_options %}<option value="{{ option.id }}">{{ option.label }}</option>{% endfor %}
+            </select>
+          </div>
+          <div>
+            <label for="target-provider">Provider</label>
+            <select id="target-provider" name="provider_id">
+              {% for option in provider_options %}<option value="{{ option.id }}">{{ option.label }}</option>{% endfor %}
+            </select>
+          </div>
+          <div><label for="target-model">Upstream model</label><input id="target-model" name="upstream_model" required></div>
+          <div><label for="target-priority">Priority</label><input id="target-priority" name="priority" type="number" value="1"></div>
+          <div><label for="target-weight">Weight</label><input id="target-weight" name="weight" type="number" value="1"></div>
+          <div class="form-submit"><button type="submit" class="btn btn-primary">Add</button></div>
+        </form>
+      </details>
+    </section>
+
+    <section id="client-keys" class="card">
+      <h2>Client keys</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Name</th><th>RPM</th><th>RPD</th><th>Monthly req</th><th>Token quota</th><th>Budget</th><th>Routes</th><th>Month usage</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody>
+          {% for client_key in client_keys %}
+            <tr>
+              <td>{{ client_key.name }}</td>
+              <td>{{ client_key.rpm }}</td>
+              <td>{{ client_key.rpd }}</td>
+              <td>{{ client_key.monthly_quota }}</td>
+              <td>{{ client_key.token_quota }}</td>
+              <td>{{ client_key.budget }}</td>
+              <td class="mono small-text">{{ client_key.allowed_routes }}</td>
+              <td>{{ client_key.month_requests }} req / {{ client_key.month_tokens }} tok / {{ client_key.month_cost }}</td>
+              <td>{% if client_key.enabled %}<span class="badge badge-ok">enabled</span>{% else %}<span class="badge badge-off">disabled</span>{% endif %}</td>
+              <td class="actions">
+                <form method="post" action="/admin/ui/client-keys/{{ client_key.id }}/toggle" class="inline-form">
+                  <button type="submit" class="btn btn-small">{% if client_key.enabled %}Disable{% else %}Enable{% endif %}</button>
+                </form>
+                <form method="post" action="/admin/ui/client-keys/{{ client_key.id }}/delete" class="inline-form">
+                  <button type="submit" class="btn btn-small btn-danger">Delete</button>
+                </form>
+              </td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <details class="add-panel">
+        <summary>Add client key</summary>
+        <form method="post" action="/admin/ui/client-keys/create" class="grid-form">
+          <div><label for="ck-name">Name</label><input id="ck-name" name="name" required></div>
+          <div><label for="ck-rpm">RPM</label><input id="ck-rpm" name="rpm" type="number" min="1"></div>
+          <div><label for="ck-rpd">RPD</label><input id="ck-rpd" name="rpd" type="number" min="1"></div>
+          <div><label for="ck-monthly">Monthly requests</label><input id="ck-monthly" name="monthly_quota" type="number" min="1"></div>
+          <div><label for="ck-tokens">Token quota</label><input id="ck-tokens" name="token_quota" type="number" min="1"></div>
+          <div><label for="ck-budget">Budget</label><input id="ck-budget" name="budget" type="number" step="0.01" min="0"></div>
+          <div><label for="ck-routes">Allowed routes (comma separated, empty = all)</label><input id="ck-routes" name="allowed_routes"></div>
+          <div class="form-submit"><button type="submit" class="btn btn-primary">Create</button></div>
+        </form>
+      </details>
+    </section>
+
+    <section id="prices" class="card">
+      <h2>Model prices <span class="muted small">per million tokens</span></h2>
+      {% if prices.is_empty() %}
+        <p class="muted">No prices configured; logged cost will be 0.</p>
+      {% else %}
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Model</th><th>Input</th><th>Output</th><th>Cached input</th></tr></thead>
+            <tbody>
+            {% for price in prices %}
+              <tr>
+                <td class="mono">{{ price.model }}</td>
+                <td>{{ price.input_per_million }}</td>
+                <td>{{ price.output_per_million }}</td>
+                <td>{{ price.cached_per_million }}</td>
+              </tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% endif %}
+      <details class="add-panel">
+        <summary>Set price</summary>
+        <form method="post" action="/admin/ui/prices/set" class="grid-form">
+          <div><label for="price-model">Model</label><input id="price-model" name="model" required></div>
+          <div><label for="price-in">Input</label><input id="price-in" name="input_per_million" type="number" step="any" min="0" required></div>
+          <div><label for="price-out">Output</label><input id="price-out" name="output_per_million" type="number" step="any" min="0" required></div>
+          <div><label for="price-cached">Cached input</label><input id="price-cached" name="cached_input_per_million" type="number" step="any" min="0"></div>
+          <div class="form-submit"><button type="submit" class="btn btn-primary">Save</button></div>
+        </form>
+      </details>
+    </section>
+
+  </main>
+</body>
+</html>

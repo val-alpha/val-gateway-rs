@@ -20,7 +20,7 @@ Work in progress. See the plan phases below.
 - [x] Phase 5: Prompt caching support (pass-through, session affinity, cache token logging)
 - [x] Phase 6: Usage logging and cost estimation (per-request logs, model pricing, aggregates: top models, token and cache-token totals, summary by model/provider/route/client key, cache hit rate)
 - [x] Phase 7: Admin REST API (providers, keys, routes, client keys with limits, usage summary and top models)
-- [ ] Phase 8: Admin web UI
+- [x] Phase 8: Admin web UI (dashboard at `/admin/ui`, protected by an HttpOnly cookie session)
 - [ ] Phase 9: Windows deployment docs and full test pass
 
 ## Build
@@ -54,6 +54,26 @@ All `/admin` endpoints require `Authorization: Bearer <ADMIN_TOKEN>`.
 - `GET /admin/usage/logs?limit=50`
 
 `from`/`to` are UTC dates (`YYYY-MM-DD`, inclusive) and default to today.
+
+## Admin Web UI
+
+Open `http://localhost:8000/admin/ui` in a browser and sign in with `ADMIN_TOKEN`
+(stored as an HttpOnly cookie). The dashboard covers:
+
+- Usage today: request/token/cost totals per model with cache hit rate
+- Providers: add, enable/disable, delete
+- Upstream keys: add (stored encrypted, never displayed), delete
+- Routes: aliases, system prompts, targets with priority/weight
+- Client keys: create with limits (the raw key is shown once), enable/disable, delete
+- Model prices: per-million token pricing used for cost estimation
+
+## Client key limits
+
+Limits are enforced on every `/v1/*` request (D8): `rpm` (in-memory fixed
+window), `rpd`, `monthly_quota` (requests), `token_quota`, `budget` (monthly
+cost from usage logs), and `allowed_routes` (comma-separated route names).
+Exceeding a limit returns `429` (or `403` for a disallowed route) with
+`X-RateLimit-Remaining-*` headers on both error and success responses.
 
 ## License
 
