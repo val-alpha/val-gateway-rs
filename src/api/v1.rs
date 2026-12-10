@@ -15,6 +15,7 @@ use std::time::Instant;
 use crate::api::anthropic;
 use crate::auth;
 use crate::error::ApiError;
+use crate::limits;
 use crate::providers::{
     dispatch_chat, dispatch_chat_stream, CanonicalEvent, ChatRequest, ChatResponse, Usage,
 };
@@ -363,6 +364,11 @@ pub async fn chat_completions(
     let session = session_id(&headers, &request);
     route.apply_system_prompt(&mut request);
 
+    let remaining = match limits::enforce_limits(&state, &client_key, Some(&route.name)).await {
+        Ok(remaining) => remaining,
+        Err(response) => return Ok(response),
+    };
+
     if request.stream {
         let started = Instant::now();
         let (events, served) = open_stream(&state, &route, &request, &session).await?;
@@ -374,9 +380,11 @@ pub async fn chat_completions(
             started,
         };
         let stream = render_openai_stream(request.model.clone(), events, log);
-        return Ok(Sse::new(stream)
+        let mut response = Sse::new(stream)
             .keep_alive(KeepAlive::default())
-            .into_response());
+            .into_response();
+        response.headers_mut().extend(remaining.headers());
+        return Ok(response);
     }
 
     let started = Instant::now();
@@ -403,7 +411,7 @@ pub async fn chat_completions(
             .await;
             log_served(&route.name, &served, &response.usage, latency_ms, cost);
 
-            Ok(Json(json!({
+            let mut response = Json(json!({
                 "id": random_request_id("chatcmpl"),
                 "object": "chat.completion",
                 "created": auth::unix_now(),
@@ -422,7 +430,9 @@ pub async fn chat_completions(
                     },
                 }
             }))
-            .into_response())
+            .into_response();
+            response.headers_mut().extend(remaining.headers());
+            Ok(response)
         }
         Err(error) => {
             let latency_ms = started.elapsed().as_millis() as i64;
@@ -454,6 +464,11 @@ pub async fn messages(
     }
     route.apply_system_prompt(&mut request);
 
+    let remaining = match limits::enforce_limits(&state, &client_key, Some(&route.name)).await {
+        Ok(remaining) => remaining,
+        Err(response) => return Ok(response),
+    };
+
     if request.stream {
         let started = Instant::now();
         let (events, served) = open_stream(&state, &route, &request, &session).await?;
@@ -465,9 +480,11 @@ pub async fn messages(
             started,
         };
         let stream = render_anthropic_stream(request.model.clone(), events, log);
-        return Ok(Sse::new(stream)
+        let mut response = Sse::new(stream)
             .keep_alive(KeepAlive::default())
-            .into_response());
+            .into_response();
+        response.headers_mut().extend(remaining.headers());
+        return Ok(response);
     }
 
     let started = Instant::now();
@@ -494,12 +511,14 @@ pub async fn messages(
             .await;
             log_served(&route.name, &served, &response.usage, latency_ms, 0.0);
 
-            Ok(Json(anthropic::render_response(
+            let mut response = Json(anthropic::render_response(
                 &request.model,
                 &random_request_id("msg"),
                 &response,
             ))
-            .into_response())
+            .into_response();
+            response.headers_mut().extend(remaining.headers());
+            Ok(response)
         }
         Err(error) => {
             let latency_ms = started.elapsed().as_millis() as i64;

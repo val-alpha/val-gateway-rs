@@ -4,12 +4,18 @@ use sqlx::SqlitePool;
 
 use crate::error::ApiError;
 
-/// A verified gateway client key.
+/// A verified gateway client key with its usage limits (D8).
 #[derive(Debug, Clone, sqlx::FromRow)]
-#[allow(dead_code)] // id and name are surfaced by admin endpoints in phase 7
 pub struct ClientKey {
     pub id: i64,
+    #[allow(dead_code)] // surfaced by logging and the admin UI
     pub name: String,
+    pub rpm: Option<i64>,
+    pub rpd: Option<i64>,
+    pub monthly_quota: Option<i64>,
+    pub token_quota: Option<i64>,
+    pub budget: Option<f64>,
+    pub allowed_routes: Option<String>,
 }
 
 /// Hashes a raw client key for storage/lookup. Raw keys are never persisted.
@@ -53,7 +59,8 @@ pub async fn require_client_key(
     let key_hash = hash_key(&raw);
     let now = unix_now();
     let client_key = sqlx::query_as::<_, ClientKey>(
-        "SELECT id, name FROM client_keys \
+        "SELECT id, name, rpm, rpd, monthly_quota, token_quota, budget, allowed_routes \
+         FROM client_keys \
          WHERE key_hash = ? AND enabled = 1 AND (expires_at IS NULL OR expires_at > ?)",
     )
     .bind(&key_hash)

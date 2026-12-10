@@ -5,6 +5,7 @@ use sqlx::SqlitePool;
 
 use crate::config::Config;
 use crate::keys::pool::KeyPool;
+use crate::limits::RateLimiter;
 
 /// Shared application state handed to every handler.
 pub struct AppState {
@@ -12,6 +13,7 @@ pub struct AppState {
     pub config: Config,
     pub http: reqwest::Client,
     pub pool: KeyPool,
+    pub limiter: RateLimiter,
 }
 
 impl AppState {
@@ -26,6 +28,7 @@ impl AppState {
             config,
             http,
             pool,
+            limiter: RateLimiter::new(),
         }))
     }
 }
