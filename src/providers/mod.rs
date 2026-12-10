@@ -34,6 +34,9 @@ pub struct ChatRequest {
 pub struct Usage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    /// Tokens served from the provider-side prompt cache (D5).
+    #[serde(default)]
+    pub cache_read_tokens: u64,
 }
 
 /// Canonical chat response returned by every adapter.

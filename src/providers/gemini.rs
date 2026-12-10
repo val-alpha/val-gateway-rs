@@ -155,6 +155,7 @@ fn parse_usage(value: &Value) -> Usage {
     Usage {
         prompt_tokens: value["promptTokenCount"].as_u64().unwrap_or(0),
         completion_tokens: value["candidatesTokenCount"].as_u64().unwrap_or(0),
+        cache_read_tokens: value["cachedContentTokenCount"].as_u64().unwrap_or(0),
     }
 }
 
@@ -173,6 +174,7 @@ fn event_stream(
     let mut decoder = SseDecoder::new();
     let mut prompt_tokens: u64 = 0;
     let mut completion_tokens: u64 = 0;
+    let mut cache_read_tokens: u64 = 0;
     let mut stop_reason = "stop".to_string();
 
     async_stream::stream! {
@@ -197,6 +199,7 @@ fn event_stream(
                 if value["usageMetadata"].is_object() {
                     prompt_tokens = value["usageMetadata"]["promptTokenCount"].as_u64().unwrap_or(prompt_tokens);
                     completion_tokens = value["usageMetadata"]["candidatesTokenCount"].as_u64().unwrap_or(completion_tokens);
+                    cache_read_tokens = value["usageMetadata"]["cachedContentTokenCount"].as_u64().unwrap_or(cache_read_tokens);
                 }
                 continue;
             }
@@ -210,7 +213,11 @@ fn event_stream(
                 None => {
                     yield Ok(CanonicalEvent::Finish {
                         finish_reason: stop_reason.clone(),
-                        usage: Some(Usage { prompt_tokens, completion_tokens }),
+                        usage: Some(Usage {
+                            prompt_tokens,
+                            completion_tokens,
+                            cache_read_tokens,
+                        }),
                     });
                     break;
                 }

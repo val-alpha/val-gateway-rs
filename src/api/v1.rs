@@ -31,6 +31,24 @@ fn db_error(e: sqlx::Error) -> ApiError {
     ApiError::internal(format!("database error: {e}"))
 }
 
+/// Session identity for key affinity (D5): explicit `X-Session-ID` header,
+/// otherwise a hash of the first non-system message prefix.
+fn session_id(headers: &HeaderMap, request: &ChatRequest) -> String {
+    if let Some(value) = headers.get("x-session-id").and_then(|v| v.to_str().ok()) {
+        let value = value.trim();
+        if !value.is_empty() {
+            return format!("s:{value}");
+        }
+    }
+    let prefix: String = request
+        .messages
+        .iter()
+        .find(|m| m.role != "system")
+        .map(|m| m.content.chars().take(256).collect())
+        .unwrap_or_default();
+    format!("c:{}", auth::hash_key(&prefix))
+}
+
 fn random_request_id(prefix: &str) -> String {
     let bytes: [u8; 6] = rand::thread_rng().gen();
     format!("{prefix}-{}", hex::encode(bytes))
@@ -45,6 +63,7 @@ async fn execute_non_stream(
     state: &AppState,
     route: &ResolvedRoute,
     request: &ChatRequest,
+    session: &str,
 ) -> Result<ChatResponse, ApiError> {
     let mut last_failure: Option<String> = None;
 
@@ -55,7 +74,7 @@ async fn execute_non_stream(
 
         let Some(pool_key) = state
             .pool
-            .select(target.provider_id, &target.rotation)
+            .select_affinity(target.provider_id, &target.rotation, Some(session))
             .await
             .map_err(db_error)?
         else {
@@ -112,6 +131,7 @@ async fn open_stream(
     state: &AppState,
     route: &ResolvedRoute,
     request: &ChatRequest,
+    session: &str,
 ) -> Result<EventStream, ApiError> {
     let mut last_failure: Option<String> = None;
 
@@ -122,7 +142,7 @@ async fn open_stream(
 
         let Some(pool_key) = state
             .pool
-            .select(target.provider_id, &target.rotation)
+            .select_affinity(target.provider_id, &target.rotation, Some(session))
             .await
             .map_err(db_error)?
         else {
@@ -233,10 +253,11 @@ pub async fn chat_completions(
         return Err(ApiError::unavailable("route has no enabled targets"));
     }
     let mut request = request;
+    let session = session_id(&headers, &request);
     route.apply_system_prompt(&mut request);
 
     if request.stream {
-        let events = open_stream(&state, &route, &request).await?;
+        let events = open_stream(&state, &route, &request, &session).await?;
         let stream = render_openai_stream(request.model.clone(), events);
         return Ok(Sse::new(stream)
             .keep_alive(KeepAlive::default())
@@ -244,7 +265,7 @@ pub async fn chat_completions(
     }
 
     let started = std::time::Instant::now();
-    let response = execute_non_stream(&state, &route, &request).await?;
+    let response = execute_non_stream(&state, &route, &request, &session).await?;
     let latency_ms = started.elapsed().as_millis() as i64;
     log_served(&request.model, &response, latency_ms);
 
@@ -276,6 +297,7 @@ pub async fn messages(
     auth::require_client_key(&state.db, &headers).await?;
 
     let mut request = anthropic::parse_request(&body)?;
+    let session = session_id(&headers, &request);
     let route = router::resolve(&state.db, &request.model).await?;
     let Some(route) = route else {
         return Err(ApiError::not_found(format!(
@@ -289,7 +311,7 @@ pub async fn messages(
     route.apply_system_prompt(&mut request);
 
     if request.stream {
-        let events = open_stream(&state, &route, &request).await?;
+        let events = open_stream(&state, &route, &request, &session).await?;
         let stream = render_anthropic_stream(request.model.clone(), events);
         return Ok(Sse::new(stream)
             .keep_alive(KeepAlive::default())
@@ -297,7 +319,7 @@ pub async fn messages(
     }
 
     let started = std::time::Instant::now();
-    let response = execute_non_stream(&state, &route, &request).await?;
+    let response = execute_non_stream(&state, &route, &request, &session).await?;
     let latency_ms = started.elapsed().as_millis() as i64;
     log_served(&request.model, &response, latency_ms);
 
@@ -340,6 +362,7 @@ fn log_served(route: &str, response: &ChatResponse, latency_ms: i64) {
         route,
         prompt_tokens = response.usage.prompt_tokens,
         completion_tokens = response.usage.completion_tokens,
+        cache_read_tokens = response.usage.cache_read_tokens,
         latency_ms,
         "chat completion served"
     );

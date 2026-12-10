@@ -19,8 +19,10 @@ pub fn parse_request(body: &Value) -> Result<ChatRequest, ApiError> {
     let mut messages = Vec::new();
     match &body["system"] {
         Value::Null => {}
-        Value::String(text) => messages.push(system_message(text.clone())),
-        Value::Array(blocks) => messages.push(system_message(text_blocks(blocks)?)),
+        Value::String(text) => messages.push(system_message(text.clone(), None)),
+        Value::Array(blocks) => {
+            messages.push(system_message(text_blocks(blocks)?, cache_marker(blocks)))
+        }
         _ => {
             return Err(ApiError::bad_request(
                 "system must be a string or a block array",
@@ -45,7 +47,7 @@ pub fn parse_request(body: &Value) -> Result<ChatRequest, ApiError> {
             Value::Array(blocks) => messages.push(ChatMessage {
                 role,
                 content: text_blocks(blocks)?,
-                cache_control: None,
+                cache_control: cache_marker(blocks),
             }),
             _ => {
                 return Err(ApiError::bad_request(
@@ -64,12 +66,21 @@ pub fn parse_request(body: &Value) -> Result<ChatRequest, ApiError> {
     })
 }
 
-fn system_message(text: String) -> ChatMessage {
+fn system_message(text: String, cache_control: Option<Value>) -> ChatMessage {
     ChatMessage {
         role: "system".to_string(),
         content: text,
-        cache_control: None,
+        cache_control,
     }
+}
+
+/// Returns the first `cache_control` marker found on the blocks, if any (D5).
+fn cache_marker(blocks: &[Value]) -> Option<Value> {
+    blocks.iter().find_map(|block| {
+        block["cache_control"]
+            .as_object()
+            .map(|_| block["cache_control"].clone())
+    })
 }
 
 fn text_blocks(blocks: &[Value]) -> Result<String, ApiError> {
@@ -158,6 +169,29 @@ mod tests {
     }
 
     #[test]
+    fn captures_cache_control_marker() {
+        let body = json!({
+            "model": "m",
+            "max_tokens": 10,
+            "system": [{"type": "text", "text": "long doc", "cache_control": {"type": "ephemeral"}}],
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}
+                ]}
+            ]
+        });
+        let request = parse_request(&body).unwrap();
+        assert_eq!(
+            request.messages[0].cache_control.as_ref().unwrap()["type"],
+            "ephemeral"
+        );
+        assert_eq!(
+            request.messages[1].cache_control.as_ref().unwrap()["type"],
+            "ephemeral"
+        );
+    }
+
+    #[test]
     fn rejects_missing_max_tokens() {
         let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
         assert!(parse_request(&body).is_err());
@@ -184,6 +218,7 @@ mod tests {
             usage: Usage {
                 prompt_tokens: 7,
                 completion_tokens: 3,
+                cache_read_tokens: 0,
             },
         };
         let rendered = render_response("my-alias", "msg_1", &response);

@@ -16,8 +16,8 @@ Work in progress. See the plan phases below.
 - [x] Phase 1: Axum skeleton, database, config, client-key auth, OpenAI-compatible provider (non-streaming)
 - [x] Phase 2: Key pool (rotation, cooldown backoff, key encryption)
 - [x] Phase 3: Router (aliases, failover, load balancing, per-route system prompts, streaming)
-- [ ] Phase 4: Anthropic and Gemini adapters
-- [ ] Phase 5: Prompt caching support (pass-through, session affinity, cache token logging)
+- [x] Phase 4: Anthropic and Gemini adapters
+- [x] Phase 5: Prompt caching support (pass-through, session affinity, cache token logging)
 - [ ] Phase 6: Usage logging and cost estimation
 - [ ] Phase 7: Admin REST API
 - [ ] Phase 8: Admin web UI

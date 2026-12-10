@@ -152,6 +152,7 @@ fn parse_usage(value: &Value) -> Usage {
     Usage {
         prompt_tokens: value["input_tokens"].as_u64().unwrap_or(0),
         completion_tokens: value["output_tokens"].as_u64().unwrap_or(0),
+        cache_read_tokens: value["cache_read_input_tokens"].as_u64().unwrap_or(0),
     }
 }
 
@@ -170,6 +171,7 @@ fn event_stream(
     let mut decoder = SseDecoder::new();
     let mut prompt_tokens: u64 = 0;
     let mut completion_tokens: u64 = 0;
+    let mut cache_read_tokens: u64 = 0;
     let mut stop_reason = "stop".to_string();
 
     async_stream::stream! {
@@ -188,18 +190,25 @@ fn event_stream(
                         }
                     }
                     Some("message_start") => {
-                        prompt_tokens = value["message"]["usage"]["input_tokens"].as_u64().unwrap_or(0);
+                        let usage = &value["message"]["usage"];
+                        prompt_tokens = usage["input_tokens"].as_u64().unwrap_or(0);
+                        cache_read_tokens = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
                     }
                     Some("message_delta") => {
                         if let Some(reason) = value["delta"]["stop_reason"].as_str() {
                             stop_reason = map_stop_reason(reason).to_string();
                         }
                         completion_tokens = value["usage"]["output_tokens"].as_u64().unwrap_or(completion_tokens);
+                        cache_read_tokens = value["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(cache_read_tokens);
                     }
                     Some("message_stop") => {
                         yield Ok(CanonicalEvent::Finish {
                             finish_reason: stop_reason.clone(),
-                            usage: Some(Usage { prompt_tokens, completion_tokens }),
+                            usage: Some(Usage {
+                                prompt_tokens,
+                                completion_tokens,
+                                cache_read_tokens,
+                            }),
                         });
                         break;
                     }
@@ -224,7 +233,7 @@ fn event_stream(
                 None => {
                     yield Ok(CanonicalEvent::Finish {
                         finish_reason: stop_reason.clone(),
-                        usage: Some(Usage { prompt_tokens, completion_tokens }),
+                        usage: Some(Usage { prompt_tokens, completion_tokens, cache_read_tokens }),
                     });
                     break;
                 }

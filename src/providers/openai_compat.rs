@@ -14,13 +14,7 @@ pub async fn chat(
     request: &ChatRequest,
 ) -> Result<ChatResponse, ProviderError> {
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let body = json!({
-        "model": request.model,
-        "messages": request.messages,
-        "max_tokens": request.max_tokens,
-        "temperature": request.temperature,
-        "stream": false,
-    });
+    let body = build_body(request, false);
 
     let response = http
         .post(&url)
@@ -46,6 +40,23 @@ pub async fn chat(
     parse_response(&text)
 }
 
+/// Builds an OpenAI-shaped body. Cache markers are deliberately dropped:
+/// OpenAI prompt caching is automatic and prefix-based (D5).
+pub fn build_body(request: &ChatRequest, stream: bool) -> Value {
+    let messages: Vec<Value> = request
+        .messages
+        .iter()
+        .map(|m| json!({"role": m.role, "content": m.content}))
+        .collect();
+    json!({
+        "model": request.model,
+        "messages": messages,
+        "max_tokens": request.max_tokens,
+        "temperature": request.temperature,
+        "stream": stream,
+    })
+}
+
 pub fn parse_response(text: &str) -> Result<ChatResponse, ProviderError> {
     let value: Value = serde_json::from_str(text)
         .map_err(|e| ProviderError::Network(format!("invalid JSON from upstream: {e}")))?;
@@ -61,6 +72,9 @@ pub fn parse_response(text: &str) -> Result<ChatResponse, ProviderError> {
     let usage = Usage {
         prompt_tokens: value["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
         completion_tokens: value["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+        cache_read_tokens: value["usage"]["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap_or(0),
     };
 
     Ok(ChatResponse {
@@ -81,13 +95,7 @@ pub async fn chat_stream(
 ) -> Result<Pin<Box<dyn Stream<Item = Result<CanonicalEvent, ProviderError>> + Send>>, ProviderError>
 {
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let body = json!({
-        "model": request.model,
-        "messages": request.messages,
-        "max_tokens": request.max_tokens,
-        "temperature": request.temperature,
-        "stream": true,
-    });
+    let body = build_body(request, true);
 
     let response = http
         .post(&url)
@@ -141,6 +149,9 @@ fn event_stream(
                             usage = Some(Usage {
                                 prompt_tokens: value["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
                                 completion_tokens: value["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+                                cache_read_tokens: value["usage"]["prompt_tokens_details"]["cached_tokens"]
+                                    .as_u64()
+                                    .unwrap_or(0),
                             });
                         }
                     }

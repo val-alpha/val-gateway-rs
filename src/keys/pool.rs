@@ -5,6 +5,17 @@ use std::sync::Mutex;
 
 use crate::auth::unix_now;
 
+/// How long a session stays pinned to a key (prompt caches on Anthropic live
+/// about 5 minutes, so 10 minutes of stickiness is comfortably above that).
+pub const AFFINITY_TTL_SECS: i64 = 600;
+
+#[derive(Debug, Clone)]
+struct AffinityEntry {
+    provider_id: i64,
+    key_id: i64,
+    last_used_secs: i64,
+}
+
 /// A candidate upstream API key as seen by the pool.
 #[derive(Debug, Clone, sqlx::FromRow)]
 #[allow(dead_code)] // recent_errors feeds backoff decisions in a later phase
@@ -33,6 +44,7 @@ pub fn cooldown_seconds(recent_errors: i64) -> i64 {
 pub struct KeyPool {
     db: SqlitePool,
     round_robin_counters: Mutex<HashMap<i64, u64>>,
+    affinity: Mutex<HashMap<String, AffinityEntry>>,
 }
 
 impl KeyPool {
@@ -40,7 +52,66 @@ impl KeyPool {
         Self {
             db,
             round_robin_counters: Mutex::new(HashMap::new()),
+            affinity: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Like [`select`], but honors session affinity (D5): when the session was
+    /// recently served by a key of this provider and that key is still usable,
+    /// it is reused so provider-side prompt caches stay warm.
+    pub async fn select_affinity(
+        &self,
+        provider_id: i64,
+        rotation: &str,
+        session: Option<&str>,
+    ) -> Result<Option<PoolKey>, sqlx::Error> {
+        let Some(session) = session else {
+            return self.select(provider_id, rotation).await;
+        };
+        let now = unix_now();
+
+        let pinned = self
+            .affinity
+            .lock()
+            .expect("affinity mutex poisoned")
+            .get(session)
+            .cloned();
+        if let Some(entry) = pinned {
+            if entry.provider_id == provider_id && now - entry.last_used_secs <= AFFINITY_TTL_SECS {
+                let usable: Option<PoolKey> = sqlx::query_as(
+                    "SELECT id, weight, recent_errors, cooldown_until, total_requests                      FROM api_keys WHERE id = ? AND status IN ('active', 'cooldown')",
+                )
+                .bind(entry.key_id)
+                .fetch_optional(&self.db)
+                .await?;
+                if let Some(key) =
+                    usable.filter(|key| key.cooldown_until.is_none_or(|until| until <= now))
+                {
+                    self.remember(session, provider_id, key.id);
+                    return Ok(Some(key));
+                }
+            }
+        }
+
+        let chosen = self.select(provider_id, rotation).await?;
+        if let Some(key) = &chosen {
+            self.remember(session, provider_id, key.id);
+        }
+        Ok(chosen)
+    }
+
+    fn remember(&self, session: &str, provider_id: i64, key_id: i64) {
+        let mut affinity = self.affinity.lock().expect("affinity mutex poisoned");
+        let now = unix_now();
+        affinity.retain(|_, entry| now - entry.last_used_secs <= AFFINITY_TTL_SECS);
+        affinity.insert(
+            session.to_string(),
+            AffinityEntry {
+                provider_id,
+                key_id,
+                last_used_secs: now,
+            },
+        );
     }
 
     /// Picks the next usable key for a provider, skipping keys in cooldown.
@@ -343,6 +414,110 @@ mod tests {
                 .unwrap();
         assert_eq!(status, "active");
         assert_eq!(recent, 0);
+    }
+
+    #[tokio::test]
+    async fn affinity_pins_session_to_one_key() {
+        let pool = test_pool().await;
+        let provider_id = seed_provider(&pool, "round_robin", &[("a", 1), ("b", 1)]).await;
+
+        let first = pool
+            .select_affinity(provider_id, "round_robin", Some("sess-1"))
+            .await
+            .unwrap()
+            .unwrap();
+        for _ in 0..3 {
+            let again = pool
+                .select_affinity(provider_id, "round_robin", Some("sess-1"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(again.id, first.id);
+        }
+        // A different session must not be pinned to the same key.
+        let second_session = pool
+            .select_affinity(provider_id, "round_robin", Some("sess-2"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(second_session.id, first.id);
+    }
+
+    #[tokio::test]
+    async fn affinity_falls_back_when_pinned_key_cools_down() {
+        let pool = test_pool().await;
+        let provider_id = seed_provider(&pool, "round_robin", &[("a", 1), ("b", 1)]).await;
+
+        let first = pool
+            .select_affinity(provider_id, "round_robin", Some("sess-x"))
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query("UPDATE api_keys SET status = 'cooldown', cooldown_until = ? WHERE id = ?")
+            .bind(unix_now() + 3600)
+            .bind(first.id)
+            .execute(&pool.db)
+            .await
+            .unwrap();
+
+        let fallback = pool
+            .select_affinity(provider_id, "round_robin", Some("sess-x"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(fallback.id, first.id);
+    }
+
+    #[tokio::test]
+    async fn affinity_ignores_other_providers() {
+        let pool = test_pool().await;
+        let provider_a = seed_provider(&pool, "round_robin", &[("a", 1)]).await;
+        let provider_b = seed_provider(&pool, "round_robin", &[("b", 1)]).await;
+        let key_a = pool
+            .select_affinity(provider_a, "round_robin", Some("sess-p"))
+            .await
+            .unwrap()
+            .unwrap();
+        let key_b = pool
+            .select_affinity(provider_b, "round_robin", Some("sess-p"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(key_a.id, key_b.id);
+    }
+
+    #[tokio::test]
+    async fn affinity_expires_after_ttl() {
+        let pool = test_pool().await;
+        let provider_id = seed_provider(&pool, "round_robin", &[("a", 1)]).await;
+
+        let first = pool
+            .select_affinity(provider_id, "round_robin", Some("sess-t"))
+            .await
+            .unwrap()
+            .unwrap();
+        // Age the entry past the TTL.
+        {
+            let mut affinity = pool.affinity.lock().unwrap();
+            for entry in affinity.values_mut() {
+                entry.last_used_secs -= AFFINITY_TTL_SECS + 1;
+            }
+        }
+        // Round-robin with one key still returns the same key; pin a second key
+        // check via direct map state instead.
+        sqlx::query("INSERT INTO api_keys (provider_id, encrypted_key, weight) VALUES (?, ?, 1)")
+            .bind(provider_id)
+            .bind("x")
+            .execute(&pool.db)
+            .await
+            .unwrap();
+        let next = pool
+            .select_affinity(provider_id, "round_robin", Some("sess-t"))
+            .await
+            .unwrap()
+            .unwrap();
+        // After expiry the pin is gone, so round-robin advances to the other key.
+        assert_ne!(next.id, first.id);
     }
 
     #[tokio::test]
