@@ -40,10 +40,12 @@ pub fn parse_request(body: &Value) -> Result<ChatRequest, ApiError> {
             Value::String(text) => messages.push(ChatMessage {
                 role,
                 content: text.clone(),
+                cache_control: None,
             }),
             Value::Array(blocks) => messages.push(ChatMessage {
                 role,
                 content: text_blocks(blocks)?,
+                cache_control: None,
             }),
             _ => {
                 return Err(ApiError::bad_request(
@@ -66,6 +68,7 @@ fn system_message(text: String) -> ChatMessage {
     ChatMessage {
         role: "system".to_string(),
         content: text,
+        cache_control: None,
     }
 }
 

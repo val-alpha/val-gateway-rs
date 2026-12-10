@@ -1,13 +1,22 @@
+pub mod anthropic;
+pub mod gemini;
 pub mod openai_compat;
 pub mod sse;
 
+use futures_util::Stream;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::pin::Pin;
 
 /// Canonical chat message, normalized from either the OpenAI or Anthropic API shape.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    /// Prompt-cache marker from Anthropic-style clients, passed through to
+    /// adapters that support it (D5). Serialized only when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<Value>,
 }
 
 /// Canonical chat request used internally by the router and adapters.
@@ -69,5 +78,38 @@ impl ProviderError {
             ProviderError::Timeout => 504,
             _ => 502,
         }
+    }
+}
+
+/// Sends a non-streaming chat request through the adapter matching the
+/// provider's `adapter_type`. Unknown types fall back to openai_compat.
+pub async fn dispatch_chat(
+    http: &reqwest::Client,
+    adapter_type: &str,
+    base_url: &str,
+    api_key: &str,
+    request: &ChatRequest,
+) -> Result<ChatResponse, ProviderError> {
+    match adapter_type {
+        "anthropic" => anthropic::chat(http, base_url, api_key, request).await,
+        "gemini" => gemini::chat(http, base_url, api_key, request).await,
+        _ => openai_compat::chat(http, base_url, api_key, request).await,
+    }
+}
+
+/// Opens a streaming chat request through the adapter matching the provider's
+/// `adapter_type`. Unknown types fall back to openai_compat.
+pub async fn dispatch_chat_stream(
+    http: &reqwest::Client,
+    adapter_type: &str,
+    base_url: &str,
+    api_key: &str,
+    request: &ChatRequest,
+) -> Result<Pin<Box<dyn Stream<Item = Result<CanonicalEvent, ProviderError>> + Send>>, ProviderError>
+{
+    match adapter_type {
+        "anthropic" => anthropic::chat_stream(http, base_url, api_key, request).await,
+        "gemini" => gemini::chat_stream(http, base_url, api_key, request).await,
+        _ => openai_compat::chat_stream(http, base_url, api_key, request).await,
     }
 }

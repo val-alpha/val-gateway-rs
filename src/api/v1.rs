@@ -13,7 +13,9 @@ use std::sync::Arc;
 use crate::api::anthropic;
 use crate::auth;
 use crate::error::ApiError;
-use crate::providers::{openai_compat, CanonicalEvent, ChatRequest, ChatResponse};
+use crate::providers::{
+    dispatch_chat, dispatch_chat_stream, CanonicalEvent, ChatRequest, ChatResponse,
+};
 use crate::router::{self, ResolvedRoute};
 use crate::state::AppState;
 use sqlx::Row;
@@ -51,14 +53,6 @@ async fn execute_non_stream(
             break;
         }
 
-        if target.adapter_type != "openai_compat" {
-            last_failure = Some(format!(
-                "adapter '{}' is not implemented yet",
-                target.adapter_type
-            ));
-            continue;
-        }
-
         let Some(pool_key) = state
             .pool
             .select(target.provider_id, &target.rotation)
@@ -75,7 +69,14 @@ async fn execute_non_stream(
 
         let mut upstream_request = request.clone();
         upstream_request.model = target.upstream_model.clone();
-        match openai_compat::chat(&state.http, &target.base_url, &api_key, &upstream_request).await
+        match dispatch_chat(
+            &state.http,
+            &target.adapter_type,
+            &target.base_url,
+            &api_key,
+            &upstream_request,
+        )
+        .await
         {
             Ok(response) => {
                 state
@@ -119,14 +120,6 @@ async fn open_stream(
             break;
         }
 
-        if target.adapter_type != "openai_compat" {
-            last_failure = Some(format!(
-                "adapter '{}' is not implemented yet",
-                target.adapter_type
-            ));
-            continue;
-        }
-
         let Some(pool_key) = state
             .pool
             .select(target.provider_id, &target.rotation)
@@ -143,18 +136,23 @@ async fn open_stream(
 
         let mut upstream_request = request.clone();
         upstream_request.model = target.upstream_model.clone();
-        let stream =
-            openai_compat::chat_stream(&state.http, &target.base_url, &api_key, &upstream_request)
-                .await
-                .map_err(|error| {
-                    tracing::warn!(
-                        provider_id = target.provider_id,
-                        key_id = pool_key.id,
-                        "{error}"
-                    );
-                    last_failure = Some(error.to_string());
-                })
-                .ok();
+        let stream = dispatch_chat_stream(
+            &state.http,
+            &target.adapter_type,
+            &target.base_url,
+            &api_key,
+            &upstream_request,
+        )
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                provider_id = target.provider_id,
+                key_id = pool_key.id,
+                "{error}"
+            );
+            last_failure = Some(error.to_string());
+        })
+        .ok();
 
         let Some(mut stream) = stream else { continue };
 

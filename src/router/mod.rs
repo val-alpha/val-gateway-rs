@@ -98,6 +98,7 @@ impl ResolvedRoute {
             ChatMessage {
                 role: "system".to_string(),
                 content: combined,
+                cache_control: None,
             },
         );
     }
@@ -200,6 +201,7 @@ mod tests {
                 .map(|(role, content)| ChatMessage {
                     role: role.to_string(),
                     content: content.to_string(),
+                    cache_control: None,
                 })
                 .collect(),
             stream: false,
