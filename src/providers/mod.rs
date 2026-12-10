@@ -43,11 +43,13 @@ pub enum ProviderError {
     #[error("upstream request failed: {0}")]
     Network(String),
     #[error("adapter configuration error: {0}")]
+    #[allow(dead_code)] // reserved for adapter validation in later phases
     Config(String),
 }
 
 impl ProviderError {
     /// HTTP status the gateway should surface for this provider failure.
+    #[allow(dead_code)] // used once phase 3 maps upstream errors per format
     pub fn status_code(&self) -> u16 {
         match self {
             ProviderError::Http { status, .. } => *status,

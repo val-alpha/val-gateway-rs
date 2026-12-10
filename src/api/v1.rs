@@ -46,7 +46,7 @@ pub async fn chat_completions(
     let route_id: i64 = route.get("id");
 
     let target = sqlx::query(
-        "SELECT rt.upstream_model, p.id AS provider_id, p.adapter_type, p.base_url \
+        "SELECT rt.upstream_model, p.id AS provider_id, p.adapter_type, p.base_url, p.rotation \
          FROM route_targets rt \
          JOIN providers p ON p.id = rt.provider_id \
          WHERE rt.route_id = ? AND p.enabled = 1 \
@@ -63,6 +63,7 @@ pub async fn chat_completions(
     let adapter: String = target.get("adapter_type");
     let base_url: String = target.get("base_url");
     let upstream_model: String = target.get("upstream_model");
+    let rotation: String = target.get("rotation");
 
     if adapter != "openai_compat" {
         return Err(ApiError::unavailable(format!(
@@ -70,25 +71,62 @@ pub async fn chat_completions(
         )));
     }
 
-    let key_row =
-        sqlx::query("SELECT encrypted_key FROM api_keys WHERE provider_id = ? AND status = 'active' ORDER BY id LIMIT 1")
-            .bind(provider_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(db_error)?
-            .ok_or_else(|| ApiError::unavailable("no active API key for the provider"))?;
-    let encrypted_key: String = key_row.get("encrypted_key");
-    let api_key_bytes = crate::crypto::decrypt(&state.config.encryption_key, &encrypted_key)
-        .map_err(|e| ApiError::internal(format!("upstream key decryption failed: {e}")))?;
-    let api_key = String::from_utf8(api_key_bytes)
-        .map_err(|_| ApiError::internal("decrypted upstream key is not valid UTF-8"))?;
-
     let started = std::time::Instant::now();
     let mut upstream_request = request.clone();
     upstream_request.model = upstream_model;
-    let response = openai_compat::chat(&state.http, &base_url, &api_key, &upstream_request)
-        .await
-        .map_err(|e| ApiError::bad_gateway(format!("{e}")))?;
+
+    // Try up to three keys from the provider pool; every failed attempt puts
+    // its key into cooldown, so the next pick is always a different key.
+    let mut last_failure: Option<String> = None;
+    let response = loop {
+        let pool_key = match state
+            .pool
+            .select(provider_id, &rotation)
+            .await
+            .map_err(db_error)?
+        {
+            Some(key) => key,
+            None => {
+                let detail = last_failure
+                    .map(|e| format!("; last error: {e}"))
+                    .unwrap_or_default();
+                return Err(ApiError::unavailable(format!(
+                    "all API keys for the provider are cooling down or disabled{detail}"
+                )));
+            }
+        };
+
+        let key_row = sqlx::query("SELECT encrypted_key FROM api_keys WHERE id = ?")
+            .bind(pool_key.id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| ApiError::internal("pool returned a key that no longer exists"))?;
+        let encrypted_key: String = key_row.get("encrypted_key");
+        let api_key_bytes = crate::crypto::decrypt(&state.config.encryption_key, &encrypted_key)
+            .map_err(|e| ApiError::internal(format!("upstream key decryption failed: {e}")))?;
+        let api_key = String::from_utf8(api_key_bytes)
+            .map_err(|_| ApiError::internal("decrypted upstream key is not valid UTF-8"))?;
+
+        match openai_compat::chat(&state.http, &base_url, &api_key, &upstream_request).await {
+            Ok(response) => {
+                state
+                    .pool
+                    .report_success(pool_key.id)
+                    .await
+                    .map_err(db_error)?;
+                break response;
+            }
+            Err(error) => {
+                state
+                    .pool
+                    .report_failure(pool_key.id)
+                    .await
+                    .map_err(db_error)?;
+                last_failure = Some(error.to_string());
+            }
+        }
+    };
     let latency_ms = started.elapsed().as_millis() as i64;
 
     tracing::info!(

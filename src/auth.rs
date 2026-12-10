@@ -6,6 +6,7 @@ use crate::error::ApiError;
 
 /// A verified gateway client key.
 #[derive(Debug, Clone, sqlx::FromRow)]
+#[allow(dead_code)] // id and name are surfaced by admin endpoints in phase 7
 pub struct ClientKey {
     pub id: i64,
     pub name: String,

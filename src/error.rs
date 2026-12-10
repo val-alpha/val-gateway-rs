@@ -15,6 +15,7 @@ pub enum ApiError {
     #[error("{0}")]
     Unavailable(String),
     #[error("{0}")]
+    #[allow(dead_code)] // reserved for explicit upstream error mapping in phase 3
     BadGateway(String),
     #[error("{0}")]
     Internal(String),
@@ -37,6 +38,7 @@ impl ApiError {
         Self::Unavailable(message.into())
     }
 
+    #[allow(dead_code)] // reserved for explicit upstream error mapping in phase 3
     pub fn bad_gateway(message: impl Into<String>) -> Self {
         Self::BadGateway(message.into())
     }
