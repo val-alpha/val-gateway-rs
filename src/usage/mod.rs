@@ -26,7 +26,6 @@ pub struct ModelPrice {
 
 /// One aggregate row of the usage summary, grouped by model, provider, route,
 /// or client key.
-#[allow(dead_code)] // surfaced by the admin usage endpoints in phase 7
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct UsageSummaryRow {
     pub group_name: String,
@@ -135,7 +134,6 @@ pub async fn record_client_usage(
 /// Aggregated usage grouped by one dimension, restricted to a UTC date range
 /// (inclusive, `YYYY-MM-DD`). Only `from`/`to` values are interpolated by the
 /// caller; the grouped column comes from this fixed whitelist.
-#[allow(dead_code)] // surfaced by the admin usage endpoints in phase 7
 pub async fn summary(
     db: &SqlitePool,
     group_by: &str,
@@ -168,7 +166,6 @@ pub async fn summary(
 }
 
 /// The most-used models over a UTC date range, most requests first.
-#[allow(dead_code)] // surfaced by the admin usage endpoints in phase 7
 pub async fn top_models(
     db: &SqlitePool,
     from: &str,

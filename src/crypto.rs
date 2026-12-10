@@ -6,7 +6,6 @@ use rand::RngCore;
 const NONCE_LEN: usize = 12;
 
 /// Encrypts plaintext with AES-256-GCM and returns hex(nonce || ciphertext).
-#[allow(dead_code)] // used by admin key registration in a later phase; exercised in tests
 pub fn encrypt(master_key: &[u8; 32], plaintext: &[u8]) -> Result<String> {
     let cipher = Aes256Gcm::new(master_key.into());
     let mut nonce_bytes = [0u8; NONCE_LEN];

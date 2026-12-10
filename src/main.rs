@@ -10,7 +10,7 @@ mod router;
 mod state;
 mod usage;
 
-use axum::routing::{get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::Router;
 
 #[tokio::main]
@@ -31,6 +31,46 @@ async fn main() -> anyhow::Result<()> {
         .route("/v1/chat/completions", post(api::v1::chat_completions))
         .route("/v1/messages", post(api::v1::messages))
         .route("/v1/models", get(api::v1::list_models))
+        .route(
+            "/admin/providers",
+            get(api::admin::list_providers).post(api::admin::create_provider),
+        )
+        .route(
+            "/admin/providers/{id}",
+            patch(api::admin::update_provider).delete(api::admin::delete_provider),
+        )
+        .route(
+            "/admin/providers/{id}/keys",
+            get(api::admin::list_keys).post(api::admin::create_key),
+        )
+        .route(
+            "/admin/keys/{id}",
+            patch(api::admin::update_key).delete(api::admin::delete_key),
+        )
+        .route(
+            "/admin/routes",
+            get(api::admin::list_routes).post(api::admin::create_route),
+        )
+        .route(
+            "/admin/routes/{id}",
+            patch(api::admin::update_route).delete(api::admin::delete_route),
+        )
+        .route(
+            "/admin/routes/{id}/targets",
+            get(api::admin::list_targets).post(api::admin::create_target),
+        )
+        .route("/admin/targets/{id}", delete(api::admin::delete_target))
+        .route(
+            "/admin/client-keys",
+            get(api::admin::list_client_keys).post(api::admin::create_client_key),
+        )
+        .route(
+            "/admin/client-keys/{id}",
+            patch(api::admin::update_client_key).delete(api::admin::delete_client_key),
+        )
+        .route("/admin/usage/summary", get(api::admin::usage_summary))
+        .route("/admin/usage/top-models", get(api::admin::usage_top_models))
+        .route("/admin/usage/logs", get(api::admin::usage_logs))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
