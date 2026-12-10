@@ -118,8 +118,9 @@ pub fn render_response(model: &str, request_id: &str, response: &ChatResponse) -
         "stop_reason": map_stop_reason(&response.finish_reason),
         "stop_sequence": Value::Null,
         "usage": {
-            "input_tokens": response.usage.prompt_tokens,
+            "input_tokens": response.usage.prompt_tokens.saturating_sub(response.usage.cache_read_tokens),
             "output_tokens": response.usage.completion_tokens,
+            "cache_read_input_tokens": response.usage.cache_read_tokens,
         }
     })
 }
@@ -227,6 +228,22 @@ mod tests {
         assert_eq!(rendered["usage"]["input_tokens"], 7);
         assert_eq!(rendered["usage"]["output_tokens"], 3);
         assert_eq!(rendered["content"][0]["text"], "answer");
+    }
+
+    #[test]
+    fn renders_anthropic_usage_excluding_cached_tokens() {
+        let response = ChatResponse {
+            content: "answer".to_string(),
+            finish_reason: "stop".to_string(),
+            usage: Usage {
+                prompt_tokens: 100,
+                completion_tokens: 3,
+                cache_read_tokens: 60,
+            },
+        };
+        let rendered = render_response("m", "msg_2", &response);
+        assert_eq!(rendered["usage"]["input_tokens"], 40);
+        assert_eq!(rendered["usage"]["cache_read_input_tokens"], 60);
     }
 
     #[test]

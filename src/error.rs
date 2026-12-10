@@ -47,7 +47,8 @@ impl ApiError {
         Self::Internal(message.into())
     }
 
-    fn status(&self) -> StatusCode {
+    /// HTTP status this error renders with; also used for request logging.
+    pub fn status_code(&self) -> StatusCode {
         match self {
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
@@ -76,9 +77,9 @@ impl IntoResponse for ApiError {
             "error": {
                 "message": self.to_string(),
                 "type": self.error_type(),
-                "code": self.status().as_u16(),
+                "code": self.status_code().as_u16(),
             }
         });
-        (self.status(), Json(body)).into_response()
+        (self.status_code(), Json(body)).into_response()
     }
 }

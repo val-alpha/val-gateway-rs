@@ -8,6 +8,7 @@ mod keys;
 mod providers;
 mod router;
 mod state;
+mod usage;
 
 use axum::routing::{get, post};
 use axum::Router;
@@ -35,6 +36,35 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("val-gateway-rs listening on http://{addr}");
 
-    axum::serve(listener, app).await?;
+    // Graceful shutdown (D14b): stop accepting connections, then let
+    // in-flight requests finish so their usage logs are written before exit.
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to listen for Ctrl-C");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM handler")
+            .recv()
+            .await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("shutdown signal received; draining in-flight requests");
 }

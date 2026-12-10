@@ -18,8 +18,8 @@ Work in progress. See the plan phases below.
 - [x] Phase 3: Router (aliases, failover, load balancing, per-route system prompts, streaming)
 - [x] Phase 4: Anthropic and Gemini adapters
 - [x] Phase 5: Prompt caching support (pass-through, session affinity, cache token logging)
-- [ ] Phase 6: Usage logging and cost estimation
-- [ ] Phase 7: Admin REST API
+- [x] Phase 6: Usage logging and cost estimation (per-request logs, model pricing, aggregates: top models, token and cache-token totals, summary by model/provider/route/client key, cache hit rate)
+- [ ] Phase 7: Admin REST API (providers, keys, routes, client keys with limits, usage summary and top models)
 - [ ] Phase 8: Admin web UI
 - [ ] Phase 9: Windows deployment docs and full test pass
 

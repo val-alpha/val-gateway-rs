@@ -149,10 +149,13 @@ pub fn parse_response(text: &str) -> Result<ChatResponse, ProviderError> {
 }
 
 fn parse_usage(value: &Value) -> Usage {
+    let cache_read_tokens = value["cache_read_input_tokens"].as_u64().unwrap_or(0);
     Usage {
-        prompt_tokens: value["input_tokens"].as_u64().unwrap_or(0),
+        // Anthropic reports input_tokens excluding cached reads; the gateway's
+        // canonical semantics include them (like OpenAI), so add them back.
+        prompt_tokens: value["input_tokens"].as_u64().unwrap_or(0) + cache_read_tokens,
         completion_tokens: value["output_tokens"].as_u64().unwrap_or(0),
-        cache_read_tokens: value["cache_read_input_tokens"].as_u64().unwrap_or(0),
+        cache_read_tokens,
     }
 }
 
@@ -169,7 +172,7 @@ fn event_stream(
 ) -> impl Stream<Item = Result<CanonicalEvent, ProviderError>> {
     let mut bytes = response.bytes_stream();
     let mut decoder = SseDecoder::new();
-    let mut prompt_tokens: u64 = 0;
+    let mut input_tokens: u64 = 0;
     let mut completion_tokens: u64 = 0;
     let mut cache_read_tokens: u64 = 0;
     let mut stop_reason = "stop".to_string();
@@ -191,7 +194,7 @@ fn event_stream(
                     }
                     Some("message_start") => {
                         let usage = &value["message"]["usage"];
-                        prompt_tokens = usage["input_tokens"].as_u64().unwrap_or(0);
+                        input_tokens = usage["input_tokens"].as_u64().unwrap_or(0);
                         cache_read_tokens = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
                     }
                     Some("message_delta") => {
@@ -205,7 +208,7 @@ fn event_stream(
                         yield Ok(CanonicalEvent::Finish {
                             finish_reason: stop_reason.clone(),
                             usage: Some(Usage {
-                                prompt_tokens,
+                                prompt_tokens: input_tokens + cache_read_tokens,
                                 completion_tokens,
                                 cache_read_tokens,
                             }),
@@ -233,7 +236,11 @@ fn event_stream(
                 None => {
                     yield Ok(CanonicalEvent::Finish {
                         finish_reason: stop_reason.clone(),
-                        usage: Some(Usage { prompt_tokens, completion_tokens, cache_read_tokens }),
+                        usage: Some(Usage {
+                            prompt_tokens: input_tokens + cache_read_tokens,
+                            completion_tokens,
+                            cache_read_tokens,
+                        }),
                     });
                     break;
                 }
@@ -321,6 +328,18 @@ mod tests {
         assert_eq!(response.finish_reason, "length");
         assert_eq!(response.usage.prompt_tokens, 11);
         assert_eq!(response.usage.completion_tokens, 4);
+    }
+
+    #[test]
+    fn parse_usage_includes_cached_tokens_in_prompt() {
+        let usage = parse_usage(&json!({
+            "input_tokens": 40,
+            "output_tokens": 4,
+            "cache_read_input_tokens": 60
+        }));
+        assert_eq!(usage.prompt_tokens, 100);
+        assert_eq!(usage.cache_read_tokens, 60);
+        assert_eq!(usage.completion_tokens, 4);
     }
 
     #[test]

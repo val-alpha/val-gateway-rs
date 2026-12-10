@@ -12,6 +12,7 @@ pub const MAX_ATTEMPTS: usize = 3;
 #[derive(Debug, Clone)]
 pub struct Target {
     pub provider_id: i64,
+    pub provider_name: String,
     pub adapter_type: String,
     pub base_url: String,
     pub rotation: String,
@@ -124,7 +125,7 @@ pub async fn resolve(pool: &SqlitePool, alias: &str) -> Result<Option<ResolvedRo
     };
 
     let targets = sqlx::query_as::<_, TargetRow>(
-        "SELECT p.id AS provider_id, p.adapter_type, p.base_url, p.rotation, \
+        "SELECT p.id AS provider_id, p.name AS provider_name, p.adapter_type, p.base_url, p.rotation, \
                 rt.upstream_model, rt.priority, rt.weight \
          FROM route_targets rt \
          JOIN providers p ON p.id = rt.provider_id \
@@ -138,6 +139,7 @@ pub async fn resolve(pool: &SqlitePool, alias: &str) -> Result<Option<ResolvedRo
     .into_iter()
     .map(|row| Target {
         provider_id: row.provider_id,
+        provider_name: row.provider_name,
         adapter_type: row.adapter_type,
         base_url: row.base_url,
         rotation: row.rotation,
@@ -159,6 +161,7 @@ pub async fn resolve(pool: &SqlitePool, alias: &str) -> Result<Option<ResolvedRo
 #[derive(Debug, sqlx::FromRow)]
 struct TargetRow {
     provider_id: i64,
+    provider_name: String,
     adapter_type: String,
     base_url: String,
     rotation: String,
@@ -174,6 +177,7 @@ mod tests {
     fn target(provider_id: i64, priority: i64, weight: i64) -> Target {
         Target {
             provider_id,
+            provider_name: format!("provider-{provider_id}"),
             adapter_type: "openai_compat".to_string(),
             base_url: "https://example.test/v1".to_string(),
             rotation: "round_robin".to_string(),

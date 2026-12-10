@@ -6,19 +6,21 @@ use axum::Json;
 use futures_util::StreamExt;
 use rand::Rng;
 use serde_json::{json, Value};
+use sqlx::{Row, SqlitePool};
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::api::anthropic;
 use crate::auth;
 use crate::error::ApiError;
 use crate::providers::{
-    dispatch_chat, dispatch_chat_stream, CanonicalEvent, ChatRequest, ChatResponse,
+    dispatch_chat, dispatch_chat_stream, CanonicalEvent, ChatRequest, ChatResponse, Usage,
 };
 use crate::router::{self, ResolvedRoute};
 use crate::state::AppState;
-use sqlx::Row;
+use crate::usage::{self, LogEntry};
 
 type EventStream = Pin<
     Box<
@@ -54,6 +56,101 @@ fn random_request_id(prefix: &str) -> String {
     format!("{prefix}-{}", hex::encode(bytes))
 }
 
+/// The upstream call a request was served by, for usage logging (Phase 6).
+#[derive(Debug, Clone)]
+struct Served {
+    provider: String,
+    key_id: i64,
+    model: String,
+}
+
+/// Persists one request log row and, on success, accumulates the client
+/// key's daily and monthly usage counters. Logging failures never fail the
+/// request itself.
+async fn persist_log(
+    db: &SqlitePool,
+    entry: LogEntry,
+    client_key_id: Option<i64>,
+    status: i64,
+) -> f64 {
+    match usage::log_request(db, &entry).await {
+        Ok(cost) => {
+            if status == 200 {
+                if let Some(client_key_id) = client_key_id {
+                    if let Err(error) = usage::record_client_usage(
+                        db,
+                        client_key_id,
+                        entry.prompt_tokens,
+                        entry.completion_tokens,
+                        cost,
+                    )
+                    .await
+                    {
+                        tracing::warn!("client usage update failed: {error}");
+                    }
+                }
+            }
+            cost
+        }
+        Err(error) => {
+            tracing::warn!("request log write failed: {error}");
+            0.0
+        }
+    }
+}
+
+/// Streaming requests log when their event loop ends, so they carry their own
+/// copy of the logging context.
+#[derive(Debug, Clone)]
+struct StreamLog {
+    db: SqlitePool,
+    route: String,
+    served: Served,
+    client_key_id: i64,
+    started: Instant,
+}
+
+impl StreamLog {
+    async fn write(&self, usage: Option<Usage>, status: i64) {
+        let latency_ms = self.started.elapsed().as_millis() as i64;
+        let entry = LogEntry {
+            route: self.route.clone(),
+            model: self.served.model.clone(),
+            provider: Some(self.served.provider.clone()),
+            key_id: Some(self.served.key_id),
+            client_key_id: Some(self.client_key_id),
+            prompt_tokens: usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0),
+            completion_tokens: usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0),
+            cache_read_tokens: usage.as_ref().map(|u| u.cache_read_tokens).unwrap_or(0),
+            latency_ms,
+            status,
+        };
+        let _ = persist_log(&self.db, entry, Some(self.client_key_id), status).await;
+    }
+}
+
+async fn log_failure(
+    state: &AppState,
+    route: &str,
+    client_key_id: i64,
+    error: &ApiError,
+    latency_ms: i64,
+) {
+    let entry = LogEntry {
+        route: route.to_string(),
+        model: String::new(),
+        provider: None,
+        key_id: None,
+        client_key_id: Some(client_key_id),
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        cache_read_tokens: 0,
+        latency_ms,
+        status: error.status_code().as_u16() as i64,
+    };
+    let status = entry.status;
+    persist_log(&state.db, entry, Some(client_key_id), status).await;
+}
 /// Runs the canonical request against the route's targets in failover order.
 ///
 /// Each attempt picks a fresh key from the provider pool; a failed attempt
@@ -64,7 +161,7 @@ async fn execute_non_stream(
     route: &ResolvedRoute,
     request: &ChatRequest,
     session: &str,
-) -> Result<ChatResponse, ApiError> {
+) -> Result<(ChatResponse, Served), ApiError> {
     let mut last_failure: Option<String> = None;
 
     for (attempt_index, target) in route.ordered_targets().into_iter().enumerate() {
@@ -103,7 +200,12 @@ async fn execute_non_stream(
                     .report_success(pool_key.id)
                     .await
                     .map_err(db_error)?;
-                return Ok(response);
+                let served = Served {
+                    provider: target.provider_name.clone(),
+                    key_id: pool_key.id,
+                    model: target.upstream_model.clone(),
+                };
+                return Ok((response, served));
             }
             Err(error) => {
                 tracing::warn!(
@@ -132,7 +234,7 @@ async fn open_stream(
     route: &ResolvedRoute,
     request: &ChatRequest,
     session: &str,
-) -> Result<EventStream, ApiError> {
+) -> Result<(EventStream, Served), ApiError> {
     let mut last_failure: Option<String> = None;
 
     for (attempt_index, target) in route.ordered_targets().into_iter().enumerate() {
@@ -185,7 +287,12 @@ async fn open_stream(
                     .await
                     .map_err(db_error)?;
                 let committed = futures_util::stream::iter(vec![Ok(first)]);
-                return Ok(Box::pin(committed.chain(stream)));
+                let served = Served {
+                    provider: target.provider_name.clone(),
+                    key_id: pool_key.id,
+                    model: target.upstream_model.clone(),
+                };
+                return Ok((Box::pin(committed.chain(stream)), served));
             }
             Some(Err(error)) => {
                 state
@@ -240,7 +347,7 @@ pub async fn chat_completions(
     headers: HeaderMap,
     Json(request): Json<ChatRequest>,
 ) -> Result<Response, ApiError> {
-    auth::require_client_key(&state.db, &headers).await?;
+    let client_key = auth::require_client_key(&state.db, &headers).await?;
 
     let route = router::resolve(&state.db, &request.model).await?;
     let Some(route) = route else {
@@ -257,35 +364,72 @@ pub async fn chat_completions(
     route.apply_system_prompt(&mut request);
 
     if request.stream {
-        let events = open_stream(&state, &route, &request, &session).await?;
-        let stream = render_openai_stream(request.model.clone(), events);
+        let started = Instant::now();
+        let (events, served) = open_stream(&state, &route, &request, &session).await?;
+        let log = StreamLog {
+            db: state.db.clone(),
+            route: route.name.clone(),
+            served,
+            client_key_id: client_key.id,
+            started,
+        };
+        let stream = render_openai_stream(request.model.clone(), events, log);
         return Ok(Sse::new(stream)
             .keep_alive(KeepAlive::default())
             .into_response());
     }
 
-    let started = std::time::Instant::now();
-    let response = execute_non_stream(&state, &route, &request, &session).await?;
-    let latency_ms = started.elapsed().as_millis() as i64;
-    log_served(&request.model, &response, latency_ms);
+    let started = Instant::now();
+    match execute_non_stream(&state, &route, &request, &session).await {
+        Ok((response, served)) => {
+            let latency_ms = started.elapsed().as_millis() as i64;
+            let cost = persist_log(
+                &state.db,
+                LogEntry {
+                    route: route.name.clone(),
+                    model: served.model.clone(),
+                    provider: Some(served.provider.clone()),
+                    key_id: Some(served.key_id),
+                    client_key_id: Some(client_key.id),
+                    prompt_tokens: response.usage.prompt_tokens,
+                    completion_tokens: response.usage.completion_tokens,
+                    cache_read_tokens: response.usage.cache_read_tokens,
+                    latency_ms,
+                    status: 200,
+                },
+                Some(client_key.id),
+                200,
+            )
+            .await;
+            log_served(&route.name, &served, &response.usage, latency_ms, cost);
 
-    Ok(Json(json!({
-        "id": random_request_id("chatcmpl"),
-        "object": "chat.completion",
-        "created": auth::unix_now(),
-        "model": request.model,
-        "choices": [{
-            "index": 0,
-            "message": {"role": "assistant", "content": response.content},
-            "finish_reason": response.finish_reason,
-        }],
-        "usage": {
-            "prompt_tokens": response.usage.prompt_tokens,
-            "completion_tokens": response.usage.completion_tokens,
-            "total_tokens": response.usage.prompt_tokens + response.usage.completion_tokens,
+            Ok(Json(json!({
+                "id": random_request_id("chatcmpl"),
+                "object": "chat.completion",
+                "created": auth::unix_now(),
+                "model": request.model,
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": response.content},
+                    "finish_reason": response.finish_reason,
+                }],
+                "usage": {
+                    "prompt_tokens": response.usage.prompt_tokens,
+                    "completion_tokens": response.usage.completion_tokens,
+                    "total_tokens": response.usage.prompt_tokens + response.usage.completion_tokens,
+                    "prompt_tokens_details": {
+                        "cached_tokens": response.usage.cache_read_tokens,
+                    },
+                }
+            }))
+            .into_response())
         }
-    }))
-    .into_response())
+        Err(error) => {
+            let latency_ms = started.elapsed().as_millis() as i64;
+            log_failure(&state, &route.name, client_key.id, &error, latency_ms).await;
+            Err(error)
+        }
+    }
 }
 
 /// POST /v1/messages (Anthropic format, stream and non-stream).
@@ -294,7 +438,7 @@ pub async fn messages(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
-    auth::require_client_key(&state.db, &headers).await?;
+    let client_key = auth::require_client_key(&state.db, &headers).await?;
 
     let mut request = anthropic::parse_request(&body)?;
     let session = session_id(&headers, &request);
@@ -311,24 +455,58 @@ pub async fn messages(
     route.apply_system_prompt(&mut request);
 
     if request.stream {
-        let events = open_stream(&state, &route, &request, &session).await?;
-        let stream = render_anthropic_stream(request.model.clone(), events);
+        let started = Instant::now();
+        let (events, served) = open_stream(&state, &route, &request, &session).await?;
+        let log = StreamLog {
+            db: state.db.clone(),
+            route: route.name.clone(),
+            served,
+            client_key_id: client_key.id,
+            started,
+        };
+        let stream = render_anthropic_stream(request.model.clone(), events, log);
         return Ok(Sse::new(stream)
             .keep_alive(KeepAlive::default())
             .into_response());
     }
 
-    let started = std::time::Instant::now();
-    let response = execute_non_stream(&state, &route, &request, &session).await?;
-    let latency_ms = started.elapsed().as_millis() as i64;
-    log_served(&request.model, &response, latency_ms);
+    let started = Instant::now();
+    match execute_non_stream(&state, &route, &request, &session).await {
+        Ok((response, served)) => {
+            let latency_ms = started.elapsed().as_millis() as i64;
+            persist_log(
+                &state.db,
+                LogEntry {
+                    route: route.name.clone(),
+                    model: served.model.clone(),
+                    provider: Some(served.provider.clone()),
+                    key_id: Some(served.key_id),
+                    client_key_id: Some(client_key.id),
+                    prompt_tokens: response.usage.prompt_tokens,
+                    completion_tokens: response.usage.completion_tokens,
+                    cache_read_tokens: response.usage.cache_read_tokens,
+                    latency_ms,
+                    status: 200,
+                },
+                Some(client_key.id),
+                200,
+            )
+            .await;
+            log_served(&route.name, &served, &response.usage, latency_ms, 0.0);
 
-    Ok(Json(anthropic::render_response(
-        &request.model,
-        &random_request_id("msg"),
-        &response,
-    ))
-    .into_response())
+            Ok(Json(anthropic::render_response(
+                &request.model,
+                &random_request_id("msg"),
+                &response,
+            ))
+            .into_response())
+        }
+        Err(error) => {
+            let latency_ms = started.elapsed().as_millis() as i64;
+            log_failure(&state, &route.name, client_key.id, &error, latency_ms).await;
+            Err(error)
+        }
+    }
 }
 
 /// GET /v1/models: lists enabled routes (aliases) in the OpenAI models shape.
@@ -357,13 +535,16 @@ pub async fn list_models(
     Ok(Json(json!({"object": "list", "data": data})))
 }
 
-fn log_served(route: &str, response: &ChatResponse, latency_ms: i64) {
+fn log_served(route: &str, served: &Served, usage: &Usage, latency_ms: i64, cost: f64) {
     tracing::info!(
         route,
-        prompt_tokens = response.usage.prompt_tokens,
-        completion_tokens = response.usage.completion_tokens,
-        cache_read_tokens = response.usage.cache_read_tokens,
+        provider = served.provider,
+        model = served.model,
+        prompt_tokens = usage.prompt_tokens,
+        completion_tokens = usage.completion_tokens,
+        cache_read_tokens = usage.cache_read_tokens,
         latency_ms,
+        cost,
         "chat completion served"
     );
 }
@@ -371,6 +552,7 @@ fn log_served(route: &str, response: &ChatResponse, latency_ms: i64) {
 fn render_openai_stream(
     model: String,
     mut events: EventStream,
+    log: StreamLog,
 ) -> impl futures_util::Stream<Item = Result<Event, Infallible>> {
     let request_id = random_request_id("chatcmpl");
     let created = auth::unix_now();
@@ -386,6 +568,9 @@ fn render_openai_stream(
             .to_string()
         };
         yield Ok(Event::default().data(chunk(json!({"role": "assistant"}), Value::Null)));
+
+        let mut final_usage: Option<Usage> = None;
+        let mut status: i64 = 200;
         while let Some(item) = events.next().await {
             match item {
                 Ok(CanonicalEvent::Delta { content }) => {
@@ -398,8 +583,11 @@ fn render_openai_stream(
                         value["usage"] = json!({
                             "prompt_tokens": usage.prompt_tokens,
                             "completion_tokens": usage.completion_tokens,
+                            "total_tokens": usage.prompt_tokens + usage.completion_tokens,
+                            "prompt_tokens_details": {"cached_tokens": usage.cache_read_tokens},
                         });
                         final_chunk = value.to_string();
+                        final_usage = Some(usage);
                     }
                     yield Ok(Event::default().data(final_chunk));
                     yield Ok(Event::default().data("[DONE]"));
@@ -409,16 +597,19 @@ fn render_openai_stream(
                     yield Ok(Event::default().data(
                         json!({"error": {"message": error.to_string()}}).to_string(),
                     ));
+                    status = 502;
                     break;
                 }
             }
         }
+        log.write(final_usage, status).await;
     }
 }
 
 fn render_anthropic_stream(
     model: String,
     mut events: EventStream,
+    log: StreamLog,
 ) -> impl futures_util::Stream<Item = Result<Event, Infallible>> {
     let request_id = random_request_id("msg");
     async_stream::stream! {
@@ -437,6 +628,7 @@ fn render_anthropic_stream(
         }));
 
         let mut input_tokens: u64 = 0;
+        let mut cache_read_tokens: u64 = 0;
         let mut output_tokens: u64 = 0;
         let mut stop_reason = "end_turn";
         let mut upstream_failed = false;
@@ -452,7 +644,8 @@ fn render_anthropic_stream(
                 Ok(CanonicalEvent::Finish { finish_reason, usage }) => {
                     stop_reason = anthropic::map_stop_reason(&finish_reason);
                     if let Some(usage) = usage {
-                        input_tokens = usage.prompt_tokens;
+                        input_tokens = usage.prompt_tokens.saturating_sub(usage.cache_read_tokens);
+                        cache_read_tokens = usage.cache_read_tokens;
                         output_tokens = usage.completion_tokens;
                     }
                     break;
@@ -473,10 +666,20 @@ fn render_anthropic_stream(
             yield event("message_delta", json!({
                 "type": "message_delta",
                 "delta": {"stop_reason": stop_reason, "stop_sequence": Value::Null},
-                "usage": {"output_tokens": output_tokens}
+                "usage": {
+                    "output_tokens": output_tokens,
+                    "cache_read_input_tokens": cache_read_tokens,
+                }
             }));
             yield event("message_stop", json!({"type": "message_stop"}));
         }
-        let _ = input_tokens;
+
+        let usage = (!upstream_failed).then(|| Usage {
+            prompt_tokens: input_tokens + cache_read_tokens,
+            completion_tokens: output_tokens,
+            cache_read_tokens,
+        });
+        let status: i64 = if upstream_failed { 502 } else { 200 };
+        log.write(usage, status).await;
     }
 }
