@@ -31,3 +31,4 @@ strip = true
 
 [dev-dependencies]
 http = "1"
+http-body-util = "0.1"
