@@ -3,7 +3,7 @@ pub mod gemini;
 pub mod openai_compat;
 pub mod sse;
 
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::pin::Pin;
@@ -91,8 +91,29 @@ impl ProviderError {
     }
 }
 
+/// Long-dash characters the house style forbids in assistant output. Models
+/// reintroduce them despite prompt rules, so the dispatch boundary strips
+/// them deterministically.
+const LONG_DASHES: [char; 3] = ['\u{2014}', '\u{2E3A}', '\u{2E3B}'];
+
+/// Removes long-dash characters from assistant output. A spaced long dash
+/// acting as a clause join becomes ", "; any remaining long dash becomes "-".
+/// No-op for text without long dashes.
+fn sanitize_output(text: &str) -> String {
+    if !text.chars().any(|c| LONG_DASHES.contains(&c)) {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    for dash in LONG_DASHES {
+        out = out.replace(&format!(" {dash} "), ", ");
+        out = out.replace(dash, "-");
+    }
+    out
+}
+
 /// Sends a non-streaming chat request through the adapter matching the
 /// provider's `adapter_type`. Unknown types fall back to openai_compat.
+/// Assistant text is sanitized at this single boundary (see sanitize_output).
 pub async fn dispatch_chat(
     http: &reqwest::Client,
     adapter_type: &str,
@@ -100,15 +121,20 @@ pub async fn dispatch_chat(
     api_key: &str,
     request: &ChatRequest,
 ) -> Result<ChatResponse, ProviderError> {
-    match adapter_type {
-        "anthropic" => anthropic::chat(http, base_url, api_key, request).await,
-        "gemini" => gemini::chat(http, base_url, api_key, request).await,
-        _ => openai_compat::chat(http, base_url, api_key, request).await,
-    }
+    let mut response = match adapter_type {
+        "anthropic" => anthropic::chat(http, base_url, api_key, request).await?,
+        "gemini" => gemini::chat(http, base_url, api_key, request).await?,
+        _ => openai_compat::chat(http, base_url, api_key, request).await?,
+    };
+    response.content = sanitize_output(&response.content);
+    Ok(response)
 }
 
 /// Opens a streaming chat request through the adapter matching the provider's
-/// `adapter_type`. Unknown types fall back to openai_compat.
+/// `adapter_type`. Unknown types fall back to openai_compat. Each streamed
+/// delta is sanitized at this single boundary (see sanitize_output); a
+/// multi-byte dash never spans two deltas because every SSE chunk is a
+/// complete JSON string.
 pub async fn dispatch_chat_stream(
     http: &reqwest::Client,
     adapter_type: &str,
@@ -117,9 +143,31 @@ pub async fn dispatch_chat_stream(
     request: &ChatRequest,
 ) -> Result<Pin<Box<dyn Stream<Item = Result<CanonicalEvent, ProviderError>> + Send>>, ProviderError>
 {
-    match adapter_type {
-        "anthropic" => anthropic::chat_stream(http, base_url, api_key, request).await,
-        "gemini" => gemini::chat_stream(http, base_url, api_key, request).await,
-        _ => openai_compat::chat_stream(http, base_url, api_key, request).await,
+    let stream = match adapter_type {
+        "anthropic" => anthropic::chat_stream(http, base_url, api_key, request).await?,
+        "gemini" => gemini::chat_stream(http, base_url, api_key, request).await?,
+        _ => openai_compat::chat_stream(http, base_url, api_key, request).await?,
+    };
+    Ok(Box::pin(stream.map(|event| {
+        event.map(|e| match e {
+            CanonicalEvent::Delta { content } => CanonicalEvent::Delta {
+                content: sanitize_output(&content),
+            },
+            other => other,
+        })
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_output_replaces_spaced_and_bare_long_dashes() {
+        assert_eq!(sanitize_output("a \u{2014} b"), "a, b");
+        assert_eq!(sanitize_output("a\u{2014}b"), "a-b");
+        assert_eq!(sanitize_output("x \u{2E3A} y"), "x, y");
+        assert_eq!(sanitize_output("angka 5\u{2013}10"), "angka 5\u{2013}10");
+        assert_eq!(sanitize_output("tanpa dash"), "tanpa dash");
     }
 }
