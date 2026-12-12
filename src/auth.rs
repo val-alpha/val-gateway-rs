@@ -31,17 +31,23 @@ pub fn unix_now() -> i64 {
 }
 
 fn extract_bearer(headers: &HeaderMap) -> Option<String> {
-    let value = headers
-        .get(axum::http::header::AUTHORIZATION)?
-        .to_str()
-        .ok()?;
-    let token = value.strip_prefix("Bearer ")?;
-    let token = token.trim();
-    if token.is_empty() {
-        None
-    } else {
-        Some(token.to_string())
+    let token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|token| !token.is_empty());
+    if token.is_some() {
+        return token.map(str::to_string);
     }
+    // Anthropic-native clients authenticate with x-api-key instead of the
+    // Authorization header; accept both on /v1/messages.
+    headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
 }
 
 /// Verifies the Authorization header against an enabled, unexpired client key.
@@ -89,5 +95,29 @@ mod tests {
     #[test]
     fn hash_differs_per_key() {
         assert_ne!(hash_key("sk-gw-a"), hash_key("sk-gw-b"));
+    }
+
+    #[test]
+    fn x_api_key_header_is_accepted_when_authorization_absent() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-api-key",
+            axum::http::HeaderValue::from_static("sk-gw-abc"),
+        );
+        assert_eq!(extract_bearer(&headers).as_deref(), Some("sk-gw-abc"));
+    }
+
+    #[test]
+    fn authorization_header_wins_over_x_api_key() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-api-key",
+            axum::http::HeaderValue::from_static("sk-gw-abc"),
+        );
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer sk-gw-xyz"),
+        );
+        assert_eq!(extract_bearer(&headers).as_deref(), Some("sk-gw-xyz"));
     }
 }
