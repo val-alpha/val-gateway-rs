@@ -418,7 +418,7 @@ pub async fn list_routes(
     require_admin(&state, &headers)?;
 
     let route_rows = sqlx::query(
-        "SELECT id, name, system_prompt, system_prompt_mode, enabled FROM routes ORDER BY id",
+        "SELECT id, name, system_prompt, system_prompt_mode, enabled, context_length FROM routes ORDER BY id",
     )
     .fetch_all(&state.db)
     .await
@@ -426,7 +426,7 @@ pub async fn list_routes(
 
     let target_rows = sqlx::query(
         "SELECT t.id, t.route_id, t.provider_id, p.name AS provider_name, t.upstream_model, \
-                t.priority, t.weight \
+                t.priority, t.weight, t.context_length \
          FROM route_targets t JOIN providers p ON p.id = t.provider_id ORDER BY t.route_id, t.priority, t.id",
     )
     .fetch_all(&state.db)
@@ -448,6 +448,7 @@ pub async fn list_routes(
                         "upstream_model": t.get::<String, _>("upstream_model"),
                         "priority": t.get::<i64, _>("priority"),
                         "weight": t.get::<i64, _>("weight"),
+                        "context_length": t.get::<Option<i64>, _>("context_length"),
                     })
                 })
                 .collect();
@@ -457,6 +458,7 @@ pub async fn list_routes(
                 "system_prompt": row.get::<String, _>("system_prompt"),
                 "system_prompt_mode": row.get::<String, _>("system_prompt_mode"),
                 "enabled": row.get::<i64, _>("enabled") == 1,
+                "context_length": row.get::<Option<i64>, _>("context_length"),
                 "targets": targets,
             })
         })
@@ -479,13 +481,15 @@ pub async fn create_route(
         &["prepend", "replace", "off"],
         "system_prompt_mode",
     )?;
+    let context_length = optional_i64(&body, "context_length")?.filter(|v| *v > 0);
 
     let result = sqlx::query(
-        "INSERT INTO routes (name, system_prompt, system_prompt_mode) VALUES (?, ?, ?)",
+        "INSERT INTO routes (name, system_prompt, system_prompt_mode, context_length) VALUES (?, ?, ?, ?)",
     )
     .bind(name)
     .bind(system_prompt)
     .bind(mode)
+    .bind(context_length)
     .execute(&state.db)
     .await
     .map_err(|e| {
@@ -511,7 +515,7 @@ pub async fn update_route(
     require_admin(&state, &headers)?;
 
     let row = sqlx::query(
-        "SELECT name, system_prompt, system_prompt_mode, enabled FROM routes WHERE id = ?",
+        "SELECT name, system_prompt, system_prompt_mode, enabled, context_length FROM routes WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(&state.db)
@@ -523,6 +527,7 @@ pub async fn update_route(
     let mut system_prompt: String = row.get("system_prompt");
     let mut mode: String = row.get("system_prompt_mode");
     let mut enabled: i64 = row.get("enabled");
+    let mut context_length: Option<i64> = row.get("context_length");
 
     if let Some(value) = optional_string(&body, "name")? {
         name = value;
@@ -540,14 +545,25 @@ pub async fn update_route(
     if let Some(value) = optional_bool(&body, "enabled")? {
         enabled = value as i64;
     }
+    if let Some(value) = optional_i64(&body, "context_length")? {
+        if value <= 0 {
+            return Err(ApiError::bad_request(
+                "context_length must be a positive token count",
+            ));
+        }
+        context_length = Some(value);
+    } else if explicit_null(&body, "context_length") {
+        context_length = None;
+    }
 
     sqlx::query(
-        "UPDATE routes SET name = ?, system_prompt = ?, system_prompt_mode = ?, enabled = ? WHERE id = ?",
+        "UPDATE routes SET name = ?, system_prompt = ?, system_prompt_mode = ?, enabled = ?, context_length = ? WHERE id = ?",
     )
     .bind(&name)
     .bind(&system_prompt)
     .bind(&mode)
     .bind(enabled)
+    .bind(context_length)
     .bind(id)
     .execute(&state.db)
     .await
@@ -584,16 +600,18 @@ pub async fn create_target(
     let upstream_model = required_string(&body, "upstream_model")?;
     let priority = optional_i64(&body, "priority")?.unwrap_or(1);
     let weight = optional_i64(&body, "weight")?.unwrap_or(1);
+    let context_length = optional_i64(&body, "context_length")?.filter(|v| *v > 0);
 
     let result = sqlx::query(
-        "INSERT INTO route_targets (route_id, provider_id, upstream_model, priority, weight) \
-         VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO route_targets (route_id, provider_id, upstream_model, priority, weight, context_length) \
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(provider_id)
     .bind(upstream_model)
     .bind(priority)
     .bind(weight)
+    .bind(context_length)
     .execute(&state.db)
     .await
     .map_err(|e| {
@@ -615,7 +633,7 @@ pub async fn list_targets(
     require_admin(&state, &headers)?;
 
     let rows = sqlx::query(
-        "SELECT t.id, t.provider_id, p.name AS provider_name, t.upstream_model, t.priority, t.weight \
+        "SELECT t.id, t.provider_id, p.name AS provider_name, t.upstream_model, t.priority, t.weight, t.context_length \
          FROM route_targets t JOIN providers p ON p.id = t.provider_id \
          WHERE t.route_id = ? ORDER BY t.priority, t.id",
     )
@@ -634,6 +652,7 @@ pub async fn list_targets(
                 "upstream_model": row.get::<String, _>("upstream_model"),
                 "priority": row.get::<i64, _>("priority"),
                 "weight": row.get::<i64, _>("weight"),
+                "context_length": row.get::<Option<i64>, _>("context_length"),
             })
         })
         .collect();
@@ -665,7 +684,7 @@ pub async fn update_target(
     require_admin(&state, &headers)?;
 
     let row = sqlx::query(
-        "SELECT provider_id, upstream_model, priority, weight FROM route_targets WHERE id = ?",
+        "SELECT provider_id, upstream_model, priority, weight, context_length FROM route_targets WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(&state.db)
@@ -677,6 +696,7 @@ pub async fn update_target(
     let mut upstream_model: String = row.get("upstream_model");
     let mut priority: i64 = row.get("priority");
     let mut weight: i64 = row.get("weight");
+    let mut context_length: Option<i64> = row.get("context_length");
 
     if let Some(value) = optional_i64(&body, "provider_id")? {
         provider_id = value;
@@ -690,14 +710,25 @@ pub async fn update_target(
     if let Some(value) = optional_i64(&body, "weight")? {
         weight = value;
     }
+    if let Some(value) = optional_i64(&body, "context_length")? {
+        if value <= 0 {
+            return Err(ApiError::bad_request(
+                "context_length must be a positive token count",
+            ));
+        }
+        context_length = Some(value);
+    } else if explicit_null(&body, "context_length") {
+        context_length = None;
+    }
 
     let result = sqlx::query(
-        "UPDATE route_targets SET provider_id = ?, upstream_model = ?, priority = ?, weight = ? WHERE id = ?",
+        "UPDATE route_targets SET provider_id = ?, upstream_model = ?, priority = ?, weight = ?, context_length = ? WHERE id = ?",
     )
     .bind(provider_id)
     .bind(&upstream_model)
     .bind(priority)
     .bind(weight)
+    .bind(context_length)
     .bind(id)
     .execute(&state.db)
     .await

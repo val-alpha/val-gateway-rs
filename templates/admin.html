@@ -38,7 +38,10 @@
             <tbody>
             {% for row in usage %}
               <tr class="transition-colors hover:bg-panel/50">
-                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2 font-head">{{ row.model }}</td>
+                <td class="border-b border-edge/40 px-3 py-2 font-head">
+                  {{ row.model }}
+                  {% if !row.context_note.is_empty() %}{% if row.context_level == "danger" %}<span class="ml-1 inline-block rounded-full bg-danger/20 px-2 py-0.5 font-head text-[11px] text-danger">{{ row.context_note }}</span>{% else %}<span class="ml-1 inline-block rounded-full bg-warn/20 px-2 py-0.5 font-head text-[11px] text-warn">{{ row.context_note }}</span>{% endif %}{% endif %}
+                </td>
                 <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ row.requests }}</td>
                 <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ row.prompt_tokens }}</td>
                 <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ row.completion_tokens }}</td>
@@ -184,14 +187,17 @@
           <tbody>
           {% for route in routes %}
             <tr class="align-top transition-colors hover:bg-panel/50">
-              <td class="break-words border-b border-edge/40 px-3 py-2">{{ route.name }}</td>
+              <td class="break-words border-b border-edge/40 px-3 py-2">
+                {{ route.name }}
+                {% if !route.context_label.is_empty() %}<span class="ml-1 inline-block rounded-full bg-panel px-2 py-0.5 font-head text-[11px] text-dim" title="Alias context length override">ctx {{ route.context_label }}</span>{% endif %}
+              </td>
               <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ ui::badge(text=route.system_prompt_mode) }}</td>
               <td class="border-b border-edge/40 px-3 py-2 text-[12px] text-dim">{% if !route.system_prompt.is_empty() %}<p class="line-clamp-3 whitespace-normal break-words" title="{{ route.system_prompt }}">{{ route.system_prompt }}</p>{% else %}<span class="text-dim/60">none</span>{% endif %}</td>
               <td class="border-b border-edge/40 px-3 py-2">
                 <ul class="space-y-1">
                 {% for target in route.targets %}
                   <li class="font-head text-[12px] text-dim">
-                    <div class="flex items-center gap-1.5">{{ target.provider_name }}:{{ target.upstream_model }} (p{{ target.priority }}/w{{ target.weight }})
+                    <div class="flex items-center gap-1.5">{{ target.provider_name }}:{{ target.upstream_model }} (p{{ target.priority }}/w{{ target.weight }}{% if !target.context_label.is_empty() %}/ctx {{ target.context_label }}{% endif %})
                       <form method="post" action="/admin/ui/targets/{{ target.id }}/delete" class="inline">{{ ui::btn_delete_tiny(aria="Delete target") }}</form>
                     </div>
                     <details class="min-w-0">
@@ -207,6 +213,7 @@
                           <div>{{ ui::label(for_id="target-{{ target.id }}-priority", text="Priority") }}<input id="target-{{ target.id }}-priority" name="priority" type="number" value="{{ target.priority }}" class="{{ ui::input_cls() }}"></div>
                           <div>{{ ui::label(for_id="target-{{ target.id }}-weight", text="Weight") }}<input id="target-{{ target.id }}-weight" name="weight" type="number" value="{{ target.weight }}" class="{{ ui::input_cls() }}"></div>
                         </div>
+                        <div>{{ ui::label(for_id="target-{{ target.id }}-ctx", text="Context length (tokens, empty = route default)") }}<input id="target-{{ target.id }}-ctx" name="context_length" type="number" min="1" value="{{ target.context_input }}" class="{{ ui::input_cls() }}"></div>
                         {{ ui::btn_save(text="Save") }}
                       </form>
                     </details>
@@ -229,6 +236,7 @@
                         </select>
                       </div>
                       <div>{{ ui::label(for_id="route-{{ route.id }}-prompt", text="System prompt (empty clears it)") }}<textarea id="route-{{ route.id }}-prompt" name="system_prompt" rows="4" class="{{ ui::input_cls() }} resize-y">{{ route.system_prompt }}</textarea></div>
+                      <div>{{ ui::label(for_id="route-{{ route.id }}-ctx", text="Context length (tokens, empty = from targets)") }}<input id="route-{{ route.id }}-ctx" name="context_length" type="number" min="1" value="{{ route.context_input }}" class="{{ ui::input_cls() }}"></div>
                       {{ ui::btn_save(text="Save") }}
                     </form>
                   </details>
@@ -251,6 +259,7 @@
             </select>
           </div>
           <div class="sm:col-span-2 lg:col-span-2">{{ ui::label(for_id="route-prompt", text="System prompt") }}<textarea id="route-prompt" name="system_prompt" rows="3" placeholder="Optional. Leave empty for none." class="{{ ui::input_cls() }} resize-y"></textarea></div>
+          <div>{{ ui::label(for_id="route-ctx", text="Context length (tokens, empty = from targets)") }}<input id="route-ctx" name="context_length" type="number" min="1" class="{{ ui::input_cls() }}"></div>
           <div class="flex items-end sm:col-span-2 lg:col-span-4">{{ ui::btn_primary(text="Create") }}</div>
         </form>
       </details>
@@ -270,6 +279,7 @@
           <div>{{ ui::label(for_id="target-model", text="Upstream model") }}<input id="target-model" name="upstream_model" required class="{{ ui::input_cls() }}"></div>
           <div>{{ ui::label(for_id="target-priority", text="Priority") }}<input id="target-priority" name="priority" type="number" value="1" class="{{ ui::input_cls() }}"></div>
           <div>{{ ui::label(for_id="target-weight", text="Weight") }}<input id="target-weight" name="weight" type="number" value="1" class="{{ ui::input_cls() }}"></div>
+          <div>{{ ui::label(for_id="target-ctx", text="Context length (tokens, optional)") }}<input id="target-ctx" name="context_length" type="number" min="1" class="{{ ui::input_cls() }}"></div>
           <div class="flex items-end lg:col-span-5">{{ ui::btn_primary(text="Add") }}</div>
         </form>
       </details>

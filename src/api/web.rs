@@ -150,6 +150,11 @@ struct UsageRow {
     cache_read_tokens: i64,
     cache_hit_rate: String,
     cost: String,
+    /// Human-readable context headroom note, empty when the model has no
+    /// configured context length.
+    context_note: String,
+    /// "warn" at 80% of the context limit, "danger" at 100%, otherwise empty.
+    context_level: String,
 }
 
 struct Totals {
@@ -188,6 +193,10 @@ struct TargetRow {
     upstream_model: String,
     priority: i64,
     weight: i64,
+    /// "1M" / "262144", empty when unset.
+    context_label: String,
+    /// Raw digits for form prefill, empty when unset.
+    context_input: String,
 }
 
 struct RouteRow {
@@ -196,6 +205,8 @@ struct RouteRow {
     system_prompt_mode: String,
     system_prompt: String,
     enabled: bool,
+    context_label: String,
+    context_input: String,
     targets: Vec<TargetRow>,
 }
 
@@ -253,12 +264,42 @@ fn optional_f64_label(value: Option<f64>) -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
+/// Compact token-count label: 1048576 stays exact, 256000 becomes "256K".
+fn format_tokens(tokens: i64) -> String {
+    if tokens >= 1_000_000 && tokens % 1_000_000 == 0 {
+        format!("{}M", tokens / 1_000_000)
+    } else if tokens >= 1_000 && tokens % 1_000 == 0 {
+        format!("{}K", tokens / 1_000)
+    } else {
+        tokens.to_string()
+    }
+}
+
+/// Effective context limit per upstream model: the route alias override when
+/// set, otherwise the smallest configured target limit on any route serving
+/// the model.
+async fn context_limits(db: &sqlx::SqlitePool) -> Result<HashMap<String, i64>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT t.upstream_model AS model, MIN(COALESCE(r.context_length, t.context_length)) AS eff \
+         FROM route_targets t JOIN routes r ON r.id = t.route_id \
+         WHERE COALESCE(r.context_length, t.context_length) IS NOT NULL \
+         GROUP BY t.upstream_model",
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.get::<String, _>("model"), row.get::<i64, _>("eff")))
+        .collect())
+}
+
 async fn build_dashboard(state: &AppState) -> Result<AdminTemplate, ApiError> {
     let today: String = sqlx::query_scalar("SELECT date('now')")
         .fetch_one(&state.db)
         .await
         .map_err(db_error)?;
 
+    let limits = context_limits(&state.db).await.map_err(db_error)?;
     let summary = usage::summary(&state.db, "model", &today, &today)
         .await
         .map_err(db_error)?;
@@ -277,6 +318,27 @@ async fn build_dashboard(state: &AppState) -> Result<AdminTemplate, ApiError> {
         } else {
             0.0
         };
+        let (context_note, context_level) = match limits.get(&row.group_name) {
+            Some(&limit) if row.prompt_tokens > 0 => {
+                let pct = row.prompt_tokens as f64 / limit as f64 * 100.0;
+                let level = if pct >= 100.0 {
+                    "danger"
+                } else if pct >= 80.0 {
+                    "warn"
+                } else {
+                    ""
+                };
+                if level.is_empty() {
+                    (String::new(), String::new())
+                } else {
+                    (
+                        format!("{:.0}% of {} ctx", pct, format_tokens(limit)),
+                        level.to_string(),
+                    )
+                }
+            }
+            _ => (String::new(), String::new()),
+        };
         usage_rows.push(UsageRow {
             model: row.group_name.clone(),
             requests: row.requests,
@@ -285,6 +347,8 @@ async fn build_dashboard(state: &AppState) -> Result<AdminTemplate, ApiError> {
             cache_read_tokens: row.cache_read_tokens,
             cache_hit_rate: format!("{rate:.1}%"),
             cost: format!("{:.4}", row.cost),
+            context_note,
+            context_level,
         });
         totals.requests += row.requests;
         totals.prompt_tokens += row.prompt_tokens;
@@ -352,13 +416,13 @@ async fn build_dashboard(state: &AppState) -> Result<AdminTemplate, ApiError> {
         .collect();
 
     let route_rows = sqlx::query(
-        "SELECT id, name, system_prompt, system_prompt_mode, enabled FROM routes ORDER BY id",
+        "SELECT id, name, system_prompt, system_prompt_mode, enabled, context_length FROM routes ORDER BY id",
     )
     .fetch_all(&state.db)
     .await
     .map_err(db_error)?;
     let target_rows = sqlx::query(
-        "SELECT t.id, t.route_id, t.provider_id, p.name AS provider_name, t.upstream_model, t.priority, t.weight \
+        "SELECT t.id, t.route_id, t.provider_id, p.name AS provider_name, t.upstream_model, t.priority, t.weight, t.context_length \
          FROM route_targets t JOIN providers p ON p.id = t.provider_id \
          ORDER BY t.route_id, t.priority, t.id",
     )
@@ -373,21 +437,29 @@ async fn build_dashboard(state: &AppState) -> Result<AdminTemplate, ApiError> {
         let targets = target_rows
             .iter()
             .filter(|t| t.get::<i64, _>("route_id") == id)
-            .map(|t| TargetRow {
-                id: t.get("id"),
-                provider_id: t.get("provider_id"),
-                provider_name: t.get("provider_name"),
-                upstream_model: t.get("upstream_model"),
-                priority: t.get("priority"),
-                weight: t.get("weight"),
+            .map(|t| {
+                let ctx: Option<i64> = t.get("context_length");
+                TargetRow {
+                    id: t.get("id"),
+                    provider_id: t.get("provider_id"),
+                    provider_name: t.get("provider_name"),
+                    upstream_model: t.get("upstream_model"),
+                    priority: t.get("priority"),
+                    weight: t.get("weight"),
+                    context_label: ctx.map(format_tokens).unwrap_or_default(),
+                    context_input: ctx.map(|v| v.to_string()).unwrap_or_default(),
+                }
             })
             .collect();
+        let route_ctx: Option<i64> = row.get("context_length");
         routes.push(RouteRow {
             id,
             name: name.clone(),
             system_prompt_mode: row.get("system_prompt_mode"),
             system_prompt: row.get("system_prompt"),
             enabled: row.get::<i64, _>("enabled") == 1,
+            context_label: route_ctx.map(format_tokens).unwrap_or_default(),
+            context_input: route_ctx.map(|v| v.to_string()).unwrap_or_default(),
             targets,
         });
         route_options.push(OptionRow { id, label: name });
@@ -611,7 +683,11 @@ pub async fn create_route(
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     guarded!(state, headers);
-    let body = match form_body(&form, &["name", "system_prompt", "system_prompt_mode"], &[]) {
+    let body = match form_body(
+        &form,
+        &["name", "system_prompt", "system_prompt_mode"],
+        &["context_length"],
+    ) {
         Ok(body) => body,
         Err(error) => return error_page(&error.to_string()),
     };
@@ -672,7 +748,7 @@ pub async fn create_target(
     let body = match form_body(
         &form,
         &["upstream_model"],
-        &["provider_id", "priority", "weight"],
+        &["provider_id", "priority", "weight", "context_length"],
     ) {
         Ok(body) => body,
         Err(error) => return error_page(&error.to_string()),
@@ -853,6 +929,9 @@ pub async fn edit_route(
     if let Some(mode) = form.get("system_prompt_mode") {
         body["system_prompt_mode"] = json!(mode.trim());
     }
+    if let Err(error) = nullable_numeric(&form, &mut body, "context_length") {
+        return error_page(&error.to_string());
+    }
     match admin::update_route(
         State(state.clone()),
         admin_headers(&state),
@@ -873,7 +952,7 @@ pub async fn edit_target(
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     guarded!(state, headers);
-    let body = match form_body(
+    let mut body = match form_body(
         &form,
         &["upstream_model"],
         &["provider_id", "priority", "weight"],
@@ -881,6 +960,9 @@ pub async fn edit_target(
         Ok(body) => body,
         Err(error) => return error_page(&error.to_string()),
     };
+    if let Err(error) = nullable_numeric(&form, &mut body, "context_length") {
+        return error_page(&error.to_string());
+    }
     match admin::update_target(
         State(state.clone()),
         admin_headers(&state),
