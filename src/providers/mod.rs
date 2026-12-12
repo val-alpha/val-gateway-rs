@@ -117,6 +117,12 @@ pub enum CanonicalEvent {
     Delta {
         content: String,
     },
+    /// Model reasoning trace (OpenAI `reasoning_content`, Anthropic
+    /// `thinking_delta`). Forwarded to clients that support it; never part
+    /// of the final text content.
+    Reasoning {
+        content: String,
+    },
     Finish {
         finish_reason: String,
         usage: Option<Usage>,
@@ -208,6 +214,9 @@ pub async fn dispatch_chat_stream(
     Ok(Box::pin(stream.map(|event| {
         event.map(|e| match e {
             CanonicalEvent::Delta { content } => CanonicalEvent::Delta {
+                content: sanitize_output(&content),
+            },
+            CanonicalEvent::Reasoning { content } => CanonicalEvent::Reasoning {
                 content: sanitize_output(&content),
             },
             other => other,

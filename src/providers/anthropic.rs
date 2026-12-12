@@ -214,6 +214,11 @@ fn event_stream(
                                 yield Ok(CanonicalEvent::Delta { content: text.to_string() });
                             }
                         }
+                        if let Some(thinking) = value["delta"]["thinking"].as_str() {
+                            if !thinking.is_empty() {
+                                yield Ok(CanonicalEvent::Reasoning { content: thinking.to_string() });
+                            }
+                        }
                     }
                     Some("message_start") => {
                         let usage = &value["message"]["usage"];
@@ -494,5 +499,27 @@ mod tests {
             }
             other => panic!("expected Finish, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn thinking_deltas_become_reasoning_events() {
+        let events = collect_events(&[
+            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"pondering\"}}\n\n",
+            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n",
+            b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        ])
+        .await;
+
+        let reasoning: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                CanonicalEvent::Reasoning { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, vec!["pondering"]);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, CanonicalEvent::Delta { content } if content == "Hi")));
     }
 }

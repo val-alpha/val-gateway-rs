@@ -162,6 +162,13 @@ fn event_stream(
                                 yield Ok(CanonicalEvent::Delta { content: content.to_string() });
                             }
                         }
+                        if let Some(reasoning) =
+                            value["choices"][0]["delta"]["reasoning_content"].as_str()
+                        {
+                            if !reasoning.is_empty() {
+                                yield Ok(CanonicalEvent::Reasoning { content: reasoning.to_string() });
+                            }
+                        }
                         if let Some(reason) = value["choices"][0]["finish_reason"].as_str() {
                             finish_reason.get_or_insert_with(|| reason.to_string());
                         }
@@ -437,5 +444,27 @@ mod tests {
             collect_events(&[b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"]).await;
         assert_eq!(events.len(), 2);
         assert!(matches!(events[1], CanonicalEvent::Finish { .. }));
+    }
+
+    #[tokio::test]
+    async fn reasoning_content_becomes_reasoning_events() {
+        let events = collect_events(&[
+            b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking hard\"}}]}\n\n",
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\n",
+            b"data: [DONE]\n\n",
+        ])
+        .await;
+
+        let reasoning: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                CanonicalEvent::Reasoning { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, vec!["thinking hard"]);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, CanonicalEvent::Delta { content } if content == "answer")));
     }
 }

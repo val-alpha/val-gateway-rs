@@ -161,7 +161,8 @@ pub async fn enforce_limits(
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
                 .collect();
-            if !allowed_routes.is_empty() && !allowed_routes.contains(&route) {
+            // "all" is a wildcard: the key may call every route.
+            if !allowed_routes.contains(&"all") && !allowed_routes.contains(&route) {
                 return Err(forbidden_route(route, allowed));
             }
         }
@@ -337,6 +338,20 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn allowed_routes_all_is_a_wildcard() {
+        let state = app_state().await;
+        let mut client_key = key(&[]);
+        client_key.allowed_routes = Some("all".to_string());
+
+        enforce_limits(&state, &client_key, Some("any-route"))
+            .await
+            .unwrap();
+        enforce_limits(&state, &client_key, Some("another"))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

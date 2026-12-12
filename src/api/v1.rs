@@ -727,6 +727,9 @@ fn render_openai_stream(
                 Ok(CanonicalEvent::Delta { content }) => {
                     yield Ok(Event::default().data(chunk(json!({"content": content}), Value::Null)));
                 }
+                Ok(CanonicalEvent::Reasoning { content }) => {
+                    yield Ok(Event::default().data(chunk(json!({"reasoning_content": content}), Value::Null)));
+                }
                 Ok(CanonicalEvent::Finish { finish_reason, usage }) => {
                     let mut final_chunk = chunk(json!({}), json!(finish_reason));
                     if let Some(usage) = usage {
@@ -773,10 +776,13 @@ fn render_anthropic_stream(
                 "usage": {"input_tokens": 0, "output_tokens": 0}
             }
         }));
-        yield event("content_block_start", json!({
-            "type": "content_block_start", "index": 0,
-            "content_block": {"type": "text", "text": ""}
-        }));
+
+        // Blocks are opened lazily: a reasoning trace opens a thinking block
+        // first; the first text delta closes it (when present) and opens the
+        // text block at the next index, matching the Anthropic event shape.
+        let mut next_index: u64 = 0;
+        let mut thinking_index: Option<u64> = None;
+        let mut text_index: Option<u64> = None;
 
         let mut input_tokens: u64 = 0;
         let mut cache_read_tokens: u64 = 0;
@@ -786,9 +792,36 @@ fn render_anthropic_stream(
 
         while let Some(item) = events.next().await {
             match item {
-                Ok(CanonicalEvent::Delta { content }) => {
+                Ok(CanonicalEvent::Reasoning { content }) => {
+                    if thinking_index.is_none() {
+                        yield event("content_block_start", json!({
+                            "type": "content_block_start", "index": next_index,
+                            "content_block": {"type": "thinking", "thinking": ""}
+                        }));
+                        thinking_index = Some(next_index);
+                        next_index += 1;
+                    }
                     yield event("content_block_delta", json!({
-                        "type": "content_block_delta", "index": 0,
+                        "type": "content_block_delta", "index": thinking_index.unwrap(),
+                        "delta": {"type": "thinking_delta", "thinking": content}
+                    }));
+                }
+                Ok(CanonicalEvent::Delta { content }) => {
+                    if text_index.is_none() {
+                        if let Some(index) = thinking_index.take() {
+                            yield event("content_block_stop", json!({
+                                "type": "content_block_stop", "index": index
+                            }));
+                        }
+                        yield event("content_block_start", json!({
+                            "type": "content_block_start", "index": next_index,
+                            "content_block": {"type": "text", "text": ""}
+                        }));
+                        text_index = Some(next_index);
+                        next_index += 1;
+                    }
+                    yield event("content_block_delta", json!({
+                        "type": "content_block_delta", "index": text_index.unwrap(),
                         "delta": {"type": "text_delta", "text": content}
                     }));
                 }
@@ -813,7 +846,11 @@ fn render_anthropic_stream(
         }
 
         if !upstream_failed {
-            yield event("content_block_stop", json!({"type": "content_block_stop", "index": 0}));
+            for index in [text_index, thinking_index].into_iter().flatten() {
+                yield event("content_block_stop", json!({
+                    "type": "content_block_stop", "index": index
+                }));
+            }
             yield event("message_delta", json!({
                 "type": "message_delta",
                 "delta": {"stop_reason": stop_reason, "stop_sequence": Value::Null},
@@ -998,5 +1035,138 @@ mod failover_tests {
                 .unwrap();
         assert_eq!(status, "active");
         assert!(cooldown.is_none());
+    }
+}
+
+#[cfg(test)]
+mod stream_render_tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    fn canonical_events() -> EventStream {
+        let events: Vec<Result<CanonicalEvent, crate::providers::ProviderError>> = vec![
+            Ok(CanonicalEvent::Reasoning {
+                content: "pondering".to_string(),
+            }),
+            Ok(CanonicalEvent::Delta {
+                content: "answer".to_string(),
+            }),
+            Ok(CanonicalEvent::Finish {
+                finish_reason: "stop".to_string(),
+                usage: Some(Usage {
+                    prompt_tokens: 5,
+                    completion_tokens: 3,
+                    cache_read_tokens: 0,
+                }),
+            }),
+        ];
+        Box::pin(futures_util::stream::iter(events))
+    }
+
+    async fn sse_lines(stream: EventStream, anthropic: bool) -> Vec<(String, Value)> {
+        let log = StreamLog {
+            db: sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap(),
+            route: "test".to_string(),
+            served: Served {
+                provider: "p".to_string(),
+                key_id: 1,
+                model: "m".to_string(),
+            },
+            client_key_id: 1,
+            started: std::time::Instant::now(),
+        };
+        let response = if anthropic {
+            Sse::new(render_anthropic_stream("m".to_string(), stream, log)).into_response()
+        } else {
+            Sse::new(render_openai_stream("m".to_string(), stream, log)).into_response()
+        };
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        let mut lines = Vec::new();
+        for block in text.split("\n\n") {
+            let mut name = String::new();
+            let mut data = String::new();
+            for line in block.lines() {
+                if let Some(rest) = line.strip_prefix("event: ") {
+                    name = rest.to_string();
+                } else if let Some(rest) = line.strip_prefix("data: ") {
+                    data = rest.to_string();
+                }
+            }
+            if !data.is_empty() && data != "[DONE]" {
+                lines.push((name, serde_json::from_str(&data).unwrap()));
+            }
+        }
+        lines
+    }
+
+    #[tokio::test]
+    async fn openai_stream_forwards_reasoning_content() {
+        let lines = sse_lines(canonical_events(), false).await;
+        let reasoning: Vec<&Value> = lines
+            .iter()
+            .filter_map(|(_, data)| {
+                if data["choices"][0]["delta"]["reasoning_content"].is_string() {
+                    Some(&data["choices"][0]["delta"]["reasoning_content"])
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(reasoning.len(), 1);
+        assert!(lines
+            .iter()
+            .any(|(_, data)| { data["choices"][0]["delta"]["content"] == "answer" }));
+    }
+
+    #[tokio::test]
+    async fn anthropic_stream_emits_thinking_then_text_blocks() {
+        let lines = sse_lines(canonical_events(), true).await;
+        let kinds: Vec<(String, Value)> = lines
+            .iter()
+            .filter_map(|(name, data)| {
+                let block = &data["content_block"];
+                if block.is_object() {
+                    Some((name.clone(), block["type"].clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("content_block_start".to_string(), json!("thinking")),
+                ("content_block_start".to_string(), json!("text")),
+            ]
+        );
+
+        let deltas: Vec<Value> = lines
+            .iter()
+            .filter_map(|(_, data)| {
+                if data["type"] == "content_block_delta" {
+                    Some(data["delta"].clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(deltas[0]["type"], "thinking_delta");
+        assert_eq!(deltas[0]["thinking"], "pondering");
+        assert_eq!(deltas[1]["type"], "text_delta");
+        assert_eq!(deltas[1]["text"], "answer");
+
+        // thinking block closed before the text block opened.
+        let stops: Vec<u64> = lines
+            .iter()
+            .filter_map(|(_, data)| {
+                if data["type"] == "content_block_stop" {
+                    Some(data["index"].as_u64().unwrap())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(stops, vec![0, 1]);
     }
 }
