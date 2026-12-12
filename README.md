@@ -67,6 +67,160 @@ Open `http://localhost:8000/admin/ui` in a browser and sign in with `ADMIN_TOKEN
 - Client keys: create with limits (the raw key is shown once), enable/disable, delete
 - Model prices: per-million token pricing used for cost estimation
 
+## Windows deployment
+
+The gateway is a single `.exe` with SQLite storage. Everything it needs
+(`.env`, `gateway.db`, `gateway.db-wal`, `gateway.db-shm`) is resolved
+relative to the **working directory**, so run it from a dedicated folder.
+
+### 1. Build
+
+Requires the Rust toolchain with the MSVC target (install via
+[rustup](https://rustup.rs) and the Visual Studio Build Tools).
+
+```powershell
+cd C:\gateway\val-gateway-rs   # or wherever the repo was cloned
+cargo build --release
+```
+
+The binary is `target\release\val-gateway-rs.exe`. Deploy by creating a
+folder such as `C:\gateway` and copying the exe into it:
+
+```powershell
+New-Item -ItemType Directory -Force C:\gateway | Out-Null
+Copy-Item target\release\val-gateway-rs.exe C:\gateway\
+```
+
+### 2. Configure .env
+
+```powershell
+cd C:\gateway
+Copy-Item C:\gateway\val-gateway-rs\.env.example .env
+```
+
+Generate the two required secrets with PowerShell and put them in `.env`:
+
+```powershell
+# 64 hex chars (32 bytes) for upstream key encryption
+-join ((1..64 | ForEach-Object { '{0:x}' -f (Get-Random -Max 16) }))
+
+# admin token, at least 16 characters; use a long random string
+-join ((1..48 | ForEach-Object { '{0:x}' -f (Get-Random -Max 16) }))
+```
+
+Never commit `.env`. If `ENCRYPTION_KEY` is lost, the upstream keys stored
+in the database can no longer be decrypted and must be re-entered.
+
+### 3. Run
+
+```powershell
+cd C:\gateway
+.\val-gateway-rs.exe
+```
+
+Startup validates the configuration and migrations before the server is
+ready. `GET /healthz` returns a JSON status you can use for monitoring:
+
+```powershell
+Invoke-RestMethod http://localhost:8000/healthz
+```
+
+By default the gateway binds to `127.0.0.1:8000` (local only). To serve a
+LAN, set `GATEWAY_HOST=0.0.0.0` in `.env`. Do **not** expose it to the
+internet without a reverse proxy in front.
+
+### 4. Run at startup with Task Scheduler
+
+```powershell
+$action  = New-ScheduledTaskAction -Execute "C:\gateway\val-gateway-rs.exe" `
+             -WorkingDirectory "C:\gateway"
+$trigger = New-ScheduledTaskTrigger -AtStartup
+Register-ScheduledTask -TaskName "val-gateway" -Action $action `
+    -Trigger $trigger -User "SYSTEM" -RunLevel Highest
+```
+
+The `WorkingDirectory` matters: the exe loads `.env` and creates
+`gateway.db` in its working directory.
+
+### 5. Run as a service with NSSM
+
+[NSSM](https://nssm.cc) wraps the exe in a Windows service with automatic
+restart on crash:
+
+```powershell
+nssm install val-gateway C:\gateway\val-gateway-rs.exe
+nssm set val-gateway AppDirectory C:\gateway
+nssm start val-gateway
+```
+
+Stop or remove with `nssm stop val-gateway` / `nssm remove val-gateway confirm`.
+A graceful shutdown (Ctrl+C or service stop) drains in-flight requests so
+their usage logs are written before exit.
+
+### 6. Back up the SQLite database
+
+The database runs in WAL mode. While the gateway is running, recent writes
+live in `gateway.db-wal`, so back up **all three** files together, or stop
+the service first for a single-file copy:
+
+```powershell
+# Simple: stop, copy, restart
+nssm stop val-gateway
+Copy-Item C:\gateway\gateway.db C:\backups\gateway-$(Get-Date -Format yyyyMMdd-HHmm).db
+nssm start val-gateway
+
+# Online: copy the whole set without stopping
+$stamp = Get-Date -Format yyyyMMdd-HHmm
+Copy-Item C:\gateway\gateway.db     C:\backups\gateway-$stamp.db
+Copy-Item C:\gateway\gateway.db-wal C:\backups\gateway-$stamp.db-wal -ErrorAction SilentlyContinue
+Copy-Item C:\gateway\gateway.db-shm C:\backups\gateway-$stamp.db-shm -ErrorAction SilentlyContinue
+```
+
+To schedule a daily stop-copy-start backup, wrap the three lines above in a
+`.ps1` script and register it with `Register-ScheduledTask` (daily trigger).
+
+### 7. Smoke test with Invoke-RestMethod
+
+After creating at least one provider, upstream key, route, target, and
+client key (via the web UI or the admin API below):
+
+```powershell
+$admin = "Bearer <ADMIN_TOKEN>"
+$gw    = "Bearer sk-gw-..."
+
+# Chat completion (OpenAI format)
+Invoke-RestMethod -Method Post -Uri http://localhost:8000/v1/chat/completions `
+    -ContentType "application/json" -Headers @{ Authorization = $gw } `
+    -Body '{"model":"my-alias","messages":[{"role":"user","content":"Hello"}]}'
+
+# Anthropic format
+Invoke-RestMethod -Method Post -Uri http://localhost:8000/v1/messages `
+    -ContentType "application/json" -Headers @{ Authorization = $gw } `
+    -Body '{"model":"my-alias","max_tokens":256,"messages":[{"role":"user","content":"Hello"}]}'
+
+# Admin: add a provider and an upstream key
+Invoke-RestMethod -Method Post -Uri http://localhost:8000/admin/providers `
+    -ContentType "application/json" -Headers @{ Authorization = $admin } `
+    -Body '{"name":"openrouter","adapter_type":"openai_compat","base_url":"https://openrouter.ai/api/v1"}'
+Invoke-RestMethod -Method Post -Uri http://localhost:8000/admin/providers/1/keys `
+    -ContentType "application/json" -Headers @{ Authorization = $admin } `
+    -Body '{"api_key":"sk-or-...","weight":1}'
+
+# Admin: usage summary grouped by model
+Invoke-RestMethod "http://localhost:8000/admin/usage/summary?group_by=model" -Headers @{ Authorization = $admin }
+```
+
+Streaming responses are SSE; for a quick manual check use `curl.exe -N`
+(included in Windows 10/11) with the same JSON body plus
+`"stream":true`, or point an existing OpenAI/Anthropic SDK at
+`http://localhost:8000/v1` (or `/v1` with the Anthropic base URL scheme).
+
+### 8. Admin web UI session notes
+
+- Sign in at `http://localhost:8000/admin/ui` with `ADMIN_TOKEN`.
+- The session is an **HttpOnly cookie** valid for 7 days; `POST /admin/ui/logout` clears it.
+- The cookie is not `Secure`, which is fine on localhost but one more reason to keep the gateway behind localhost or a TLS-terminating reverse proxy.
+- The UI's form actions re-call the admin REST handlers with your token; no separate permissions exist.
 ## Client key limits
 
 Limits are enforced on every `/v1/*` request (D8): `rpm` (in-memory fixed
