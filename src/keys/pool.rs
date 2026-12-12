@@ -249,11 +249,6 @@ mod tests {
         assert_eq!(chosen.id, 3);
     }
 
-    #[test]
-    fn cooldown_filter_is_tested_via_select() {
-        // Covered by the sqlx-backed tests below (future cooldown, expired cooldown).
-    }
-
     async fn test_pool() -> KeyPool {
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&db).await.unwrap();

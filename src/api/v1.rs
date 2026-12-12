@@ -342,21 +342,41 @@ async fn open_stream(
     Err(exhausted_error(&last_failure))
 }
 
-/// Decrypts a key by id; a decryption failure poisons the stored key, so the
-/// attempt is skipped without cooldown (the problem is not the upstream).
+/// Decrypts a key by id. A missing row or undecryptable (poisoned) key must
+/// not fail the whole request: it returns `None` so the failover loop moves
+/// on to the next target without cooldown (the problem is not the upstream).
+/// Database errors still propagate.
 async fn decrypt_key(state: &AppState, key_id: i64) -> Result<Option<String>, ApiError> {
-    let row = sqlx::query("SELECT encrypted_key FROM api_keys WHERE id = ?")
+    let Some(row) = sqlx::query("SELECT encrypted_key FROM api_keys WHERE id = ?")
         .bind(key_id)
         .fetch_optional(&state.db)
         .await
         .map_err(db_error)?
-        .ok_or_else(|| ApiError::internal("pool returned a key that no longer exists"))?;
+    else {
+        tracing::warn!(
+            key_id,
+            "pool returned a key that no longer exists; skipping"
+        );
+        return Ok(None);
+    };
     let encrypted_key: String = row.get("encrypted_key");
-    let bytes = crate::crypto::decrypt(&state.config.encryption_key, &encrypted_key)
-        .map_err(|e| ApiError::internal(format!("upstream key decryption failed: {e}")))?;
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| ApiError::internal("decrypted upstream key is not valid UTF-8"))
+    let bytes = match crate::crypto::decrypt(&state.config.encryption_key, &encrypted_key) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::warn!(key_id, "upstream key decryption failed; skipping: {e}");
+            return Ok(None);
+        }
+    };
+    match String::from_utf8(bytes) {
+        Ok(key) => Ok(Some(key)),
+        Err(_) => {
+            tracing::warn!(
+                key_id,
+                "decrypted upstream key is not valid UTF-8; skipping"
+            );
+            Ok(None)
+        }
+    }
 }
 
 fn exhausted_error(last_failure: &Option<String>) -> ApiError {
@@ -375,9 +395,12 @@ pub async fn chat_completions(
 ) -> Result<Response, ApiError> {
     let client_key = auth::require_client_key(&state.db, &headers).await?;
 
-    let mut request: ChatRequest = serde_json::from_value(body.clone())
+    // Collect extras before parsing so the client body is parsed exactly once
+    // (from_value consumes it; cloning it would deep-copy the whole payload).
+    let extra = extra_fields(&body);
+    let mut request: ChatRequest = serde_json::from_value(body)
         .map_err(|e| ApiError::bad_request(format!("invalid request body: {e}")))?;
-    request.extra = extra_fields(&body);
+    request.extra = extra;
 
     let route = router::resolve(&state.db, &request.model).await?;
     let Some(route) = route else {
@@ -759,5 +782,103 @@ mod extra_field_tests {
     fn extra_fields_is_empty_for_managed_only_body() {
         let body = json!({"model": "x", "messages": [], "stream": true});
         assert!(extra_fields(&body).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod failover_tests {
+    use super::*;
+    use axum::extract::State;
+    use serde_json::json;
+
+    async fn app_state() -> Arc<AppState> {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let config = crate::config::Config {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            database_url: "sqlite::memory:".to_string(),
+            encryption_key: [7u8; 32],
+            admin_token: "test-admin-token-0123456789".to_string(),
+            connect_timeout_secs: 5,
+            read_timeout_secs: 60,
+        };
+        AppState::new(pool, config).unwrap()
+    }
+
+    async fn seed_route_with_poisoned_key(state: &AppState, route: &str) {
+        let provider = sqlx::query(
+            "INSERT INTO providers (name, adapter_type, base_url, rotation) \
+             VALUES ('poisoned-provider', 'openai_compat', 'http://127.0.0.1:9/v1', 'round_robin')",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
+        let provider_id = provider.last_insert_rowid();
+        // A stored ciphertext that cannot be decrypted with the configured key.
+        sqlx::query("INSERT INTO api_keys (provider_id, encrypted_key, weight) VALUES (?, 'not-a-valid-ciphertext', 1)")
+            .bind(provider_id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let route_row = sqlx::query(
+            "INSERT INTO routes (name, system_prompt, system_prompt_mode, enabled) \
+             VALUES (?, '', 'off', 1)",
+        )
+        .bind(route)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO route_targets (route_id, provider_id, upstream_model, priority, weight) \
+             VALUES (?, ?, 'upstream-model', 1, 1)",
+        )
+        .bind(route_row.last_insert_rowid())
+        .bind(provider_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO client_keys (name, key_hash, enabled) VALUES ('test', ?, 1)")
+            .bind(crate::auth::hash_key("sk-gw-failover-test"))
+            .execute(&state.db)
+            .await
+            .unwrap();
+    }
+
+    /// A poisoned (undecryptable) upstream key must fail over, not fail the
+    /// whole request with an internal error. Baseline regression: this used
+    /// to return 500 instead of exhausting targets with 503.
+    #[tokio::test]
+    async fn poisoned_key_skips_without_failing_the_request() {
+        let state = app_state().await;
+        seed_route_with_poisoned_key(&state, "poisoned").await;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer sk-gw-failover-test".parse().unwrap(),
+        );
+        let body = json!({
+            "model": "poisoned",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+
+        let result = chat_completions(State(state.clone()), headers, Json(body)).await;
+
+        let error = result.expect_err("no usable key exists, so this must fail");
+        assert_eq!(
+            error.status_code(),
+            503,
+            "expected failover exhaustion, got a different error"
+        );
+
+        // The poisoned key was skipped, not punished: still active, no cooldown.
+        let (status, cooldown): (String, Option<i64>) =
+            sqlx::query_as("SELECT status, cooldown_until FROM api_keys")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(status, "active");
+        assert!(cooldown.is_none());
     }
 }
