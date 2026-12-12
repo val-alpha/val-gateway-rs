@@ -34,6 +34,11 @@ pub struct UsageSummaryRow {
     pub completion_tokens: i64,
     pub cache_read_tokens: i64,
     pub cost: f64,
+    /// Largest single-request prompt size in the group. Context headroom is
+    /// per request, so this is what a context limit must be compared against;
+    /// the summed prompt_tokens above spans many requests and sessions.
+    #[sqlx(default)]
+    pub max_prompt_tokens: i64,
 }
 
 pub async fn price_of(db: &SqlitePool, model: &str) -> Result<Option<ModelPrice>, sqlx::Error> {
@@ -152,7 +157,8 @@ pub async fn summary(
                 SUM(prompt_tokens) AS prompt_tokens, \
                 SUM(completion_tokens) AS completion_tokens, \
                 SUM(cache_read_tokens) AS cache_read_tokens, \
-                SUM(cost) AS cost \
+                SUM(cost) AS cost, \
+                MAX(prompt_tokens) AS max_prompt_tokens \
          FROM request_logs \
          WHERE date(created_at) BETWEEN ? AND ? \
          GROUP BY {expression} \

@@ -319,8 +319,8 @@ async fn build_dashboard(state: &AppState) -> Result<AdminTemplate, ApiError> {
             0.0
         };
         let (context_note, context_level) = match limits.get(&row.group_name) {
-            Some(&limit) if row.prompt_tokens > 0 => {
-                let pct = row.prompt_tokens as f64 / limit as f64 * 100.0;
+            Some(&limit) if row.max_prompt_tokens > 0 => {
+                let pct = row.max_prompt_tokens as f64 / limit as f64 * 100.0;
                 let level = if pct >= 100.0 {
                     "danger"
                 } else if pct >= 80.0 {
@@ -332,7 +332,7 @@ async fn build_dashboard(state: &AppState) -> Result<AdminTemplate, ApiError> {
                     (String::new(), String::new())
                 } else {
                     (
-                        format!("{:.0}% of {} ctx", pct, format_tokens(limit)),
+                        format!("peak {:.0}% of {} ctx", pct, format_tokens(limit)),
                         level.to_string(),
                     )
                 }
