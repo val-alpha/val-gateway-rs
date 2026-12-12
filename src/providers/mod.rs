@@ -8,11 +8,61 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::pin::Pin;
 
+/// One image attached to a message. Inline base64 payloads carry `media_type`
+/// and `data`; URL references (OpenAI `image_url`) carry `url` instead.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImagePart {
+    /// MIME type such as `image/png`; empty for URL references.
+    #[serde(default)]
+    pub media_type: String,
+    /// Base64 payload; empty when the image is referenced by URL.
+    #[serde(default)]
+    pub data: String,
+    /// Remote or data URI reference; None for inline base64 images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+impl ImagePart {
+    /// The reference a client sent: a data URI built from the inline payload,
+    /// or the URL verbatim.
+    pub fn uri(&self) -> String {
+        match &self.url {
+            Some(url) => url.clone(),
+            None => format!("data:{};base64,{}", self.media_type, self.data),
+        }
+    }
+
+    /// Parses an OpenAI-style image reference, which may be a data URI
+    /// (`data:image/png;base64,....`) or a remote URL.
+    pub fn from_uri(uri: &str) -> ImagePart {
+        const PREFIX: &str = "data:";
+        if let Some(rest) = uri.strip_prefix(PREFIX) {
+            if let Some((media_type, data)) = rest.split_once(";base64,") {
+                return ImagePart {
+                    media_type: media_type.to_string(),
+                    data: data.to_string(),
+                    url: None,
+                };
+            }
+        }
+        ImagePart {
+            media_type: String::new(),
+            data: String::new(),
+            url: Some(uri.to_string()),
+        }
+    }
+}
+
 /// Canonical chat message, normalized from either the OpenAI or Anthropic API shape.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    /// Images attached to the message (vision input). Empty for text-only
+    /// messages, which keeps every existing payload shape unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImagePart>,
     /// Prompt-cache marker from Anthropic-style clients, passed through to
     /// adapters that support it (D5). Serialized only when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -35,6 +85,13 @@ pub struct ChatRequest {
     /// upstream payload shapes differ.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, Value>,
+}
+
+impl ChatRequest {
+    /// True when any message carries image input; used for vision gating.
+    pub fn has_images(&self) -> bool {
+        self.messages.iter().any(|m| !m.images.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

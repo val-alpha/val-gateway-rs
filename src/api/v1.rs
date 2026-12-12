@@ -17,7 +17,8 @@ use crate::auth;
 use crate::error::ApiError;
 use crate::limits;
 use crate::providers::{
-    dispatch_chat, dispatch_chat_stream, CanonicalEvent, ChatRequest, ChatResponse, Usage,
+    dispatch_chat, dispatch_chat_stream, CanonicalEvent, ChatRequest, ChatResponse, ImagePart,
+    Usage,
 };
 use crate::router::{self, ResolvedRoute};
 use crate::state::AppState;
@@ -80,6 +81,56 @@ fn extra_fields(body: &Value) -> serde_json::Map<String, Value> {
         }
     }
     extra
+}
+
+/// Rewrites OpenAI multimodal message content in place: a content-part array
+/// becomes the canonical string content plus an `images` field, so the
+/// canonical ChatRequest can deserialize it. Text parts are joined with
+/// newlines; `image_url` parts are collected (data URIs are split into
+/// media type and base64 payload).
+fn normalize_openai_messages(body: &mut Value) -> Result<(), ApiError> {
+    let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) else {
+        return Ok(());
+    };
+    for message in messages {
+        let parts = match message.get_mut("content").map(|c| c.take()) {
+            Some(Value::Array(parts)) => parts,
+            Some(other) => {
+                message["content"] = other;
+                continue;
+            }
+            None => continue,
+        };
+        let mut text = Vec::new();
+        let mut images = Vec::new();
+        for part in parts {
+            match part.get("type").and_then(|t| t.as_str()) {
+                Some("text") => text.push(part["text"].as_str().unwrap_or_default().to_string()),
+                Some("image_url") => {
+                    let uri = part["image_url"]["url"].as_str().unwrap_or_default();
+                    if uri.is_empty() {
+                        return Err(ApiError::bad_request("image_url.url is required"));
+                    }
+                    let image = ImagePart::from_uri(uri);
+                    images.push(match &image.url {
+                        Some(url) => json!({"url": url}),
+                        None => json!({"media_type": image.media_type, "data": image.data}),
+                    });
+                }
+                Some(other) => {
+                    return Err(ApiError::bad_request(format!(
+                        "content part '{other}' is not supported yet"
+                    )))
+                }
+                None => return Err(ApiError::bad_request("content part is missing a type")),
+            }
+        }
+        message["content"] = Value::String(text.join("\n"));
+        if !images.is_empty() {
+            message["images"] = Value::Array(images);
+        }
+    }
+    Ok(())
 }
 
 /// The upstream call a request was served by, for usage logging (Phase 6).
@@ -195,6 +246,14 @@ async fn execute_non_stream(
             break;
         }
 
+        // Capability gate: skip targets that cannot serve this request
+        // (e.g. image input to a non-vision model) without spending an
+        // upstream attempt, so failover reaches a capable target.
+        if let Some(reason) = target.rejection_reason(request) {
+            last_failure = Some(reason);
+            continue;
+        }
+
         let Some(pool_key) = state
             .pool
             .select_affinity(target.provider_id, &target.rotation, Some(session))
@@ -266,6 +325,14 @@ async fn open_stream(
     for (attempt_index, target) in route.ordered_targets().into_iter().enumerate() {
         if attempt_index >= router::MAX_ATTEMPTS {
             break;
+        }
+
+        // Capability gate: skip targets that cannot serve this request
+        // (e.g. image input to a non-vision model) without spending an
+        // upstream attempt, so failover reaches a capable target.
+        if let Some(reason) = target.rejection_reason(request) {
+            last_failure = Some(reason);
+            continue;
         }
 
         let Some(pool_key) = state
@@ -398,6 +465,8 @@ pub async fn chat_completions(
     // Collect extras before parsing so the client body is parsed exactly once
     // (from_value consumes it; cloning it would deep-copy the whole payload).
     let extra = extra_fields(&body);
+    let mut body = body;
+    normalize_openai_messages(&mut body)?;
     let mut request: ChatRequest = serde_json::from_value(body)
         .map_err(|e| ApiError::bad_request(format!("invalid request body: {e}")))?;
     request.extra = extra;
@@ -411,6 +480,12 @@ pub async fn chat_completions(
     };
     if route.targets.is_empty() {
         return Err(ApiError::unavailable("route has no enabled targets"));
+    }
+    if request.has_images() && !route.targets.iter().any(|t| t.supports_vision) {
+        return Err(ApiError::bad_request(format!(
+            "no target for route '{}' supports vision input; mark a target as vision-capable in the admin UI",
+            route.name
+        )));
     }
     let session = session_id(&headers, &request);
     route.apply_system_prompt(&mut request);
@@ -512,6 +587,12 @@ pub async fn messages(
     };
     if route.targets.is_empty() {
         return Err(ApiError::unavailable("route has no enabled targets"));
+    }
+    if request.has_images() && !route.targets.iter().any(|t| t.supports_vision) {
+        return Err(ApiError::bad_request(format!(
+            "no target for route '{}' supports vision input; mark a target as vision-capable in the admin UI",
+            route.name
+        )));
     }
     route.apply_system_prompt(&mut request);
 
@@ -782,6 +863,43 @@ mod extra_field_tests {
     fn extra_fields_is_empty_for_managed_only_body() {
         let body = json!({"model": "x", "messages": [], "stream": true});
         assert!(extra_fields(&body).is_empty());
+    }
+
+    #[test]
+    fn normalize_openai_messages_splits_multimodal_content() {
+        let mut body = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "one"},
+                    {"type": "text", "text": "two"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}},
+                    {"type": "image_url", "image_url": {"url": "https://example.test/cat.png"}}
+                ]},
+                {"role": "user", "content": "plain"}
+            ]
+        });
+        normalize_openai_messages(&mut body).unwrap();
+
+        let first = &body["messages"][0];
+        assert_eq!(first["content"], "one\ntwo");
+        assert_eq!(first["images"][0]["media_type"], "image/png");
+        assert_eq!(first["images"][0]["data"], "aGk=");
+        assert_eq!(first["images"][1]["url"], "https://example.test/cat.png");
+        assert_eq!(body["messages"][1]["content"], "plain");
+        assert!(body["messages"][1].get("images").is_none());
+    }
+
+    #[test]
+    fn normalize_openai_messages_rejects_unknown_parts() {
+        let mut body = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": [{"type": "input_audio", "input_audio": {}}]}
+            ]
+        });
+        let error = normalize_openai_messages(&mut body).unwrap_err();
+        assert!(error.to_string().contains("not supported yet"));
     }
 }
 

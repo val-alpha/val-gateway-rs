@@ -426,7 +426,7 @@ pub async fn list_routes(
 
     let target_rows = sqlx::query(
         "SELECT t.id, t.route_id, t.provider_id, p.name AS provider_name, t.upstream_model, \
-                t.priority, t.weight, t.context_length \
+                t.priority, t.weight, t.context_length, t.supports_vision \
          FROM route_targets t JOIN providers p ON p.id = t.provider_id ORDER BY t.route_id, t.priority, t.id",
     )
     .fetch_all(&state.db)
@@ -449,6 +449,7 @@ pub async fn list_routes(
                         "priority": t.get::<i64, _>("priority"),
                         "weight": t.get::<i64, _>("weight"),
                         "context_length": t.get::<Option<i64>, _>("context_length"),
+                        "supports_vision": t.get::<bool, _>("supports_vision"),
                     })
                 })
                 .collect();
@@ -601,10 +602,11 @@ pub async fn create_target(
     let priority = optional_i64(&body, "priority")?.unwrap_or(1);
     let weight = optional_i64(&body, "weight")?.unwrap_or(1);
     let context_length = optional_i64(&body, "context_length")?.filter(|v| *v > 0);
+    let supports_vision = optional_bool(&body, "supports_vision")?.unwrap_or(false);
 
     let result = sqlx::query(
-        "INSERT INTO route_targets (route_id, provider_id, upstream_model, priority, weight, context_length) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO route_targets (route_id, provider_id, upstream_model, priority, weight, context_length, supports_vision) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(provider_id)
@@ -612,6 +614,7 @@ pub async fn create_target(
     .bind(priority)
     .bind(weight)
     .bind(context_length)
+    .bind(supports_vision)
     .execute(&state.db)
     .await
     .map_err(|e| {
@@ -633,7 +636,7 @@ pub async fn list_targets(
     require_admin(&state, &headers)?;
 
     let rows = sqlx::query(
-        "SELECT t.id, t.provider_id, p.name AS provider_name, t.upstream_model, t.priority, t.weight, t.context_length \
+        "SELECT t.id, t.provider_id, p.name AS provider_name, t.upstream_model, t.priority, t.weight, t.context_length, t.supports_vision \
          FROM route_targets t JOIN providers p ON p.id = t.provider_id \
          WHERE t.route_id = ? ORDER BY t.priority, t.id",
     )
@@ -653,6 +656,7 @@ pub async fn list_targets(
                 "priority": row.get::<i64, _>("priority"),
                 "weight": row.get::<i64, _>("weight"),
                 "context_length": row.get::<Option<i64>, _>("context_length"),
+                "supports_vision": row.get::<bool, _>("supports_vision"),
             })
         })
         .collect();
@@ -684,7 +688,7 @@ pub async fn update_target(
     require_admin(&state, &headers)?;
 
     let row = sqlx::query(
-        "SELECT provider_id, upstream_model, priority, weight, context_length FROM route_targets WHERE id = ?",
+        "SELECT provider_id, upstream_model, priority, weight, context_length, supports_vision FROM route_targets WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(&state.db)
@@ -697,6 +701,7 @@ pub async fn update_target(
     let mut priority: i64 = row.get("priority");
     let mut weight: i64 = row.get("weight");
     let mut context_length: Option<i64> = row.get("context_length");
+    let mut supports_vision: bool = row.get("supports_vision");
 
     if let Some(value) = optional_i64(&body, "provider_id")? {
         provider_id = value;
@@ -720,15 +725,19 @@ pub async fn update_target(
     } else if explicit_null(&body, "context_length") {
         context_length = None;
     }
+    if let Some(value) = optional_bool(&body, "supports_vision")? {
+        supports_vision = value;
+    }
 
     let result = sqlx::query(
-        "UPDATE route_targets SET provider_id = ?, upstream_model = ?, priority = ?, weight = ?, context_length = ? WHERE id = ?",
+        "UPDATE route_targets SET provider_id = ?, upstream_model = ?, priority = ?, weight = ?, context_length = ?, supports_vision = ? WHERE id = ?",
     )
     .bind(provider_id)
     .bind(&upstream_model)
     .bind(priority)
     .bind(weight)
     .bind(context_length)
+    .bind(supports_vision)
     .bind(id)
     .execute(&state.db)
     .await

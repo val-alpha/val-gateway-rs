@@ -44,11 +44,24 @@ pub async fn chat(
 /// OpenAI prompt caching is automatic and prefix-based (D5). Provider-specific
 /// `extra` fields detected in the client request are forwarded verbatim;
 /// managed fields always win because extras never contain them by construction.
+/// Messages with images get a multimodal content-part array; text-only
+/// messages keep the plain string shape.
 pub fn build_body(request: &ChatRequest, stream: bool) -> Value {
     let messages: Vec<Value> = request
         .messages
         .iter()
-        .map(|m| json!({"role": m.role, "content": m.content}))
+        .map(|m| {
+            let content = if m.images.is_empty() {
+                json!(m.content)
+            } else {
+                let mut parts = vec![json!({"type": "text", "text": m.content})];
+                for image in &m.images {
+                    parts.push(json!({"type": "image_url", "image_url": {"url": image.uri()}}));
+                }
+                json!(parts)
+            };
+            json!({"role": m.role, "content": content})
+        })
         .collect();
     let mut body = json!({
         "model": request.model,
@@ -264,6 +277,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: "user".to_string(),
                 content: "hi".to_string(),
+                images: Vec::new(),
                 cache_control: None,
             }],
             stream: false,
@@ -293,6 +307,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: "user".to_string(),
                 content: "hi".to_string(),
+                images: Vec::new(),
                 cache_control: None,
             }],
             stream: false,
@@ -308,6 +323,54 @@ mod tests {
         let mut keys: Vec<String> = body.as_object().unwrap().keys().cloned().collect();
         keys.sort();
         assert_eq!(keys, expected);
+    }
+
+    #[test]
+    fn build_body_renders_images_as_content_parts() {
+        let request = ChatRequest {
+            model: "m".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "describe".to_string(),
+                images: vec![
+                    super::super::ImagePart {
+                        media_type: "image/png".to_string(),
+                        data: "aGk=".to_string(),
+                        url: None,
+                    },
+                    super::super::ImagePart {
+                        media_type: String::new(),
+                        data: String::new(),
+                        url: Some("https://example.test/cat.png".to_string()),
+                    },
+                ],
+                cache_control: None,
+            }],
+            stream: false,
+            max_tokens: None,
+            temperature: None,
+            extra: serde_json::Map::new(),
+        };
+
+        let body = build_body(&request, false);
+        let parts = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,aGk=");
+        assert_eq!(parts[2]["image_url"]["url"], "https://example.test/cat.png");
+    }
+
+    #[test]
+    fn image_part_from_uri_splits_data_uris() {
+        let inline = super::super::ImagePart::from_uri("data:image/jpeg;base64,aGVsbG8=");
+        assert_eq!(inline.media_type, "image/jpeg");
+        assert_eq!(inline.data, "aGVsbG8=");
+        assert_eq!(inline.url, None);
+        assert_eq!(inline.uri(), "data:image/jpeg;base64,aGVsbG8=");
+
+        let remote = super::super::ImagePart::from_uri("https://example.test/x.png");
+        assert_eq!(remote.url.as_deref(), Some("https://example.test/x.png"));
+        assert_eq!(remote.uri(), "https://example.test/x.png");
     }
 
     async fn collect_events(chunks: &[&[u8]]) -> Vec<CanonicalEvent> {

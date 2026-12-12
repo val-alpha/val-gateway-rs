@@ -73,6 +73,7 @@ pub async fn chat_stream(
 /// Builds an Anthropic request body from the canonical form. System messages
 /// move to the top-level `system` field; a message carrying `cache_control`
 /// is emitted as a text block with the marker attached (prompt caching, D5).
+/// Images become `image` source blocks ahead of the text block.
 pub fn build_body(request: &ChatRequest, stream: bool) -> Value {
     let system_messages: Vec<&super::ChatMessage> = request
         .messages
@@ -84,11 +85,33 @@ pub fn build_body(request: &ChatRequest, stream: bool) -> Value {
         .iter()
         .filter(|m| m.role != "system")
         .map(|m| {
-            let content = match &m.cache_control {
-                Some(marker) => json!([
-                    {"type": "text", "text": m.content, "cache_control": marker}
-                ]),
-                None => json!(m.content),
+            let mut blocks = Vec::new();
+            for image in &m.images {
+                if let Some(url) = &image.url {
+                    blocks.push(json!({
+                        "type": "image",
+                        "source": {"type": "url", "url": url}
+                    }));
+                } else {
+                    blocks.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": image.media_type,
+                            "data": image.data
+                        }
+                    }));
+                }
+            }
+            let text_block = match &m.cache_control {
+                Some(marker) => json!({"type": "text", "text": m.content, "cache_control": marker}),
+                None => json!({"type": "text", "text": m.content}),
+            };
+            blocks.push(text_block);
+            let content = if m.images.is_empty() && m.cache_control.is_none() {
+                json!(m.content)
+            } else {
+                json!(blocks)
             };
             json!({"role": m.role, "content": content})
         })
@@ -278,11 +301,13 @@ mod tests {
                 ChatMessage {
                     role: "system".to_string(),
                     content: "be nice".to_string(),
+                    images: Vec::new(),
                     cache_control: None,
                 },
                 ChatMessage {
                     role: "user".to_string(),
                     content: "hello".to_string(),
+                    images: Vec::new(),
                     cache_control: None,
                 },
             ],
@@ -364,6 +389,62 @@ mod tests {
             }
             other => panic!("expected Http error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn build_body_renders_images_as_source_blocks() {
+        let request = ChatRequest {
+            model: "m".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "describe".to_string(),
+                images: vec![
+                    super::super::ImagePart {
+                        media_type: "image/png".to_string(),
+                        data: "aGk=".to_string(),
+                        url: None,
+                    },
+                    super::super::ImagePart {
+                        media_type: String::new(),
+                        data: String::new(),
+                        url: Some("https://example.test/cat.png".to_string()),
+                    },
+                ],
+                cache_control: None,
+            }],
+            stream: false,
+            max_tokens: Some(64),
+            temperature: None,
+            extra: serde_json::Map::new(),
+        };
+
+        let body = build_body(&request, false);
+        let content = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["source"]["type"], "base64");
+        assert_eq!(content[0]["source"]["media_type"], "image/png");
+        assert_eq!(content[1]["source"]["type"], "url");
+        assert_eq!(content[2]["type"], "text");
+        assert_eq!(content[2]["text"], "describe");
+    }
+
+    #[test]
+    fn build_body_keeps_plain_text_shape_without_images() {
+        let request = ChatRequest {
+            model: "m".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "hi".to_string(),
+                images: Vec::new(),
+                cache_control: None,
+            }],
+            stream: false,
+            max_tokens: Some(64),
+            temperature: None,
+            extra: serde_json::Map::new(),
+        };
+        let body = build_body(&request, false);
+        assert_eq!(body["messages"][0]["content"], "hi");
     }
 
     async fn collect_events(chunks: &[&[u8]]) -> Vec<CanonicalEvent> {

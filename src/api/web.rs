@@ -197,6 +197,7 @@ struct TargetRow {
     context_label: String,
     /// Raw digits for form prefill, empty when unset.
     context_input: String,
+    supports_vision: bool,
 }
 
 struct RouteRow {
@@ -422,7 +423,7 @@ async fn build_dashboard(state: &AppState) -> Result<AdminTemplate, ApiError> {
     .await
     .map_err(db_error)?;
     let target_rows = sqlx::query(
-        "SELECT t.id, t.route_id, t.provider_id, p.name AS provider_name, t.upstream_model, t.priority, t.weight, t.context_length \
+        "SELECT t.id, t.route_id, t.provider_id, p.name AS provider_name, t.upstream_model, t.priority, t.weight, t.context_length, t.supports_vision \
          FROM route_targets t JOIN providers p ON p.id = t.provider_id \
          ORDER BY t.route_id, t.priority, t.id",
     )
@@ -448,6 +449,7 @@ async fn build_dashboard(state: &AppState) -> Result<AdminTemplate, ApiError> {
                     weight: t.get("weight"),
                     context_label: ctx.map(format_tokens).unwrap_or_default(),
                     context_input: ctx.map(|v| v.to_string()).unwrap_or_default(),
+                    supports_vision: t.get::<bool, _>("supports_vision"),
                 }
             })
             .collect();
@@ -753,6 +755,8 @@ pub async fn create_target(
         Ok(body) => body,
         Err(error) => return error_page(&error.to_string()),
     };
+    let mut body = body;
+    body["supports_vision"] = json!(form.contains_key("supports_vision"));
     or_error_page(
         admin::create_target(
             State(state.clone()),
@@ -963,6 +967,7 @@ pub async fn edit_target(
     if let Err(error) = nullable_numeric(&form, &mut body, "context_length") {
         return error_page(&error.to_string());
     }
+    body["supports_vision"] = json!(form.contains_key("supports_vision"));
     match admin::update_target(
         State(state.clone()),
         admin_headers(&state),

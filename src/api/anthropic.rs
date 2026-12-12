@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 
 use crate::error::ApiError;
-use crate::providers::{ChatMessage, ChatRequest, ChatResponse};
+use crate::providers::{ChatMessage, ChatRequest, ChatResponse, ImagePart};
 
 /// Parses an Anthropic `/v1/messages` request body into the canonical form.
 pub fn parse_request(body: &Value) -> Result<ChatRequest, ApiError> {
@@ -21,7 +21,11 @@ pub fn parse_request(body: &Value) -> Result<ChatRequest, ApiError> {
         Value::Null => {}
         Value::String(text) => messages.push(system_message(text.clone(), None)),
         Value::Array(blocks) => {
-            messages.push(system_message(text_blocks(blocks)?, cache_marker(blocks)))
+            let (text, images) = content_blocks(blocks)?;
+            if !images.is_empty() {
+                return Err(ApiError::bad_request("system prompt cannot contain images"));
+            }
+            messages.push(system_message(text, cache_marker(blocks)))
         }
         _ => {
             return Err(ApiError::bad_request(
@@ -42,13 +46,18 @@ pub fn parse_request(body: &Value) -> Result<ChatRequest, ApiError> {
             Value::String(text) => messages.push(ChatMessage {
                 role,
                 content: text.clone(),
+                images: Vec::new(),
                 cache_control: None,
             }),
-            Value::Array(blocks) => messages.push(ChatMessage {
-                role,
-                content: text_blocks(blocks)?,
-                cache_control: cache_marker(blocks),
-            }),
+            Value::Array(blocks) => {
+                let (content, images) = content_blocks(blocks)?;
+                messages.push(ChatMessage {
+                    role,
+                    content,
+                    images,
+                    cache_control: cache_marker(blocks),
+                })
+            }
             _ => {
                 return Err(ApiError::bad_request(
                     "message content must be a string or a block array",
@@ -73,6 +82,7 @@ fn system_message(text: String, cache_control: Option<Value>) -> ChatMessage {
     ChatMessage {
         role: "system".to_string(),
         content: text,
+        images: Vec::new(),
         cache_control,
     }
 }
@@ -86,11 +96,36 @@ fn cache_marker(blocks: &[Value]) -> Option<Value> {
     })
 }
 
-fn text_blocks(blocks: &[Value]) -> Result<String, ApiError> {
+/// Splits content blocks into joined text plus collected images. Model-internal
+/// reasoning blocks (`thinking`, `redacted_thinking`) are skipped silently:
+/// clients echo them back in follow-up turns, and reasoning never belongs in a
+/// regenerated request to a different model.
+fn content_blocks(blocks: &[Value]) -> Result<(String, Vec<ImagePart>), ApiError> {
     let mut parts = Vec::new();
+    let mut images = Vec::new();
     for block in blocks {
         match block["type"].as_str() {
             Some("text") => parts.push(block["text"].as_str().unwrap_or_default().to_string()),
+            Some("image") => {
+                let source = &block["source"];
+                match source["type"].as_str() {
+                    Some("base64") => images.push(ImagePart {
+                        media_type: source["media_type"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                        data: source["data"].as_str().unwrap_or_default().to_string(),
+                        url: None,
+                    }),
+                    Some("url") => images.push(ImagePart {
+                        media_type: String::new(),
+                        data: String::new(),
+                        url: Some(source["url"].as_str().unwrap_or_default().to_string()),
+                    }),
+                    _ => return Err(ApiError::bad_request("image source must be base64 or url")),
+                }
+            }
+            Some("thinking") | Some("redacted_thinking") => {}
             Some(other) => {
                 return Err(ApiError::bad_request(format!(
                     "content block '{other}' is not supported yet"
@@ -99,7 +134,7 @@ fn text_blocks(blocks: &[Value]) -> Result<String, ApiError> {
             None => return Err(ApiError::bad_request("content block is missing a type")),
         }
     }
-    Ok(parts.join("\n"))
+    Ok((parts.join("\n"), images))
 }
 
 pub(crate) fn map_stop_reason(finish_reason: &str) -> &'static str {
@@ -202,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_block_types() {
+    fn rejects_image_without_source_type() {
         let body = json!({
             "model": "m",
             "max_tokens": 10,
@@ -211,7 +246,28 @@ mod tests {
             ]
         });
         let err = parse_request(&body).unwrap_err();
-        assert!(err.to_string().contains("not supported yet"));
+        assert!(err.to_string().contains("image source"));
+    }
+
+    #[test]
+    fn skips_thinking_blocks_and_collects_images() {
+        let body = json!({
+            "model": "m",
+            "max_tokens": 10,
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "thinking", "thinking": "internal reasoning"},
+                    {"type": "redacted_thinking", "data": "xxx"},
+                    {"type": "text", "text": "what is in the picture?"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGk="}}
+                ]}
+            ]
+        });
+        let request = parse_request(&body).unwrap();
+        assert_eq!(request.messages[0].content, "what is in the picture?");
+        assert_eq!(request.messages[0].images.len(), 1);
+        assert_eq!(request.messages[0].images[0].media_type, "image/png");
+        assert!(request.has_images());
     }
 
     #[test]

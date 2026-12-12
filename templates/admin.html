@@ -197,7 +197,7 @@
                 <ul class="space-y-1">
                 {% for target in route.targets %}
                   <li class="font-head text-[12px] text-dim">
-                    <div class="flex items-center gap-1.5">{{ target.provider_name }}:{{ target.upstream_model }} (p{{ target.priority }}/w{{ target.weight }}{% if !target.context_label.is_empty() %}/ctx {{ target.context_label }}{% endif %})
+                    <div class="flex items-center gap-1.5">{{ target.provider_name }}:{{ target.upstream_model }} (p{{ target.priority }}/w{{ target.weight }}{% if !target.context_label.is_empty() %}/ctx {{ target.context_label }}{% endif %}{% if target.supports_vision %}/vision{% endif %})
                       <form method="post" action="/admin/ui/targets/{{ target.id }}/delete" class="inline">{{ ui::btn_delete_tiny(aria="Delete target") }}</form>
                     </div>
                     <details class="min-w-0">
@@ -214,6 +214,9 @@
                           <div>{{ ui::label(for_id="target-{{ target.id }}-weight", text="Weight") }}<input id="target-{{ target.id }}-weight" name="weight" type="number" value="{{ target.weight }}" class="{{ ui::input_cls() }}"></div>
                         </div>
                         <div>{{ ui::label(for_id="target-{{ target.id }}-ctx", text="Context length (tokens, empty = route default)") }}<input id="target-{{ target.id }}-ctx" name="context_length" type="number" min="1" value="{{ target.context_input }}" class="{{ ui::input_cls() }}"></div>
+                        <label class="flex items-center gap-2 text-[12px] text-dim" title="Model accepts image input">
+                          <input type="checkbox" name="supports_vision" {% if target.supports_vision %}checked{% endif %} class="accent-accent"> Vision (image input)
+                        </label>
                         {{ ui::btn_save(text="Save") }}
                       </form>
                     </details>
@@ -280,6 +283,9 @@
           <div>{{ ui::label(for_id="target-priority", text="Priority") }}<input id="target-priority" name="priority" type="number" value="1" class="{{ ui::input_cls() }}"></div>
           <div>{{ ui::label(for_id="target-weight", text="Weight") }}<input id="target-weight" name="weight" type="number" value="1" class="{{ ui::input_cls() }}"></div>
           <div>{{ ui::label(for_id="target-ctx", text="Context length (tokens, optional)") }}<input id="target-ctx" name="context_length" type="number" min="1" class="{{ ui::input_cls() }}"></div>
+          <label class="flex items-center gap-2 text-[12px] text-dim lg:col-span-5" title="Model accepts image input">
+            <input type="checkbox" name="supports_vision" class="accent-accent"> Vision (image input)
+          </label>
           <div class="flex items-end lg:col-span-5">{{ ui::btn_primary(text="Add") }}</div>
         </form>
       </details>

@@ -94,7 +94,18 @@ pub fn build_body(request: &ChatRequest) -> Value {
             } else {
                 &m.role
             };
-            json!({"role": role, "parts": [{"text": m.content}]})
+            let mut parts = Vec::new();
+            for image in &m.images {
+                if let Some(url) = &image.url {
+                    parts.push(json!({"file_data": {"file_uri": url}}));
+                } else {
+                    parts.push(json!({
+                        "inline_data": {"mime_type": image.media_type, "data": image.data}
+                    }));
+                }
+            }
+            parts.push(json!({"text": m.content}));
+            json!({"role": role, "parts": parts})
         })
         .collect();
 
@@ -255,21 +266,25 @@ mod tests {
                 ChatMessage {
                     role: "system".to_string(),
                     content: "be terse".to_string(),
+                    images: Vec::new(),
                     cache_control: None,
                 },
                 ChatMessage {
                     role: "user".to_string(),
                     content: "hello".to_string(),
+                    images: Vec::new(),
                     cache_control: None,
                 },
                 ChatMessage {
                     role: "assistant".to_string(),
                     content: "hi".to_string(),
+                    images: Vec::new(),
                     cache_control: None,
                 },
                 ChatMessage {
                     role: "user".to_string(),
                     content: "bye".to_string(),
+                    images: Vec::new(),
                     cache_control: None,
                 },
             ],
@@ -300,6 +315,33 @@ mod tests {
         req.max_tokens = None;
         req.temperature = None;
         assert!(build_body(&req)["generationConfig"].is_null());
+    }
+
+    #[test]
+    fn body_renders_images_as_parts() {
+        let mut req = request();
+        req.messages[1].images.push(super::super::ImagePart {
+            media_type: "image/png".to_string(),
+            data: "aGk=".to_string(),
+            url: None,
+        });
+        let body = build_body(&req);
+        let parts = body["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(parts[0]["inline_data"]["mime_type"], "image/png");
+        assert_eq!(parts[0]["inline_data"]["data"], "aGk=");
+        assert_eq!(parts[1]["text"], "hello");
+
+        req.messages[1].images[0] = super::super::ImagePart {
+            media_type: String::new(),
+            data: String::new(),
+            url: Some("https://example.test/cat.png".to_string()),
+        };
+        let body = build_body(&req);
+        let parts = body["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(
+            parts[0]["file_data"]["file_uri"],
+            "https://example.test/cat.png"
+        );
     }
 
     #[test]

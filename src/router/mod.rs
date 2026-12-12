@@ -19,6 +19,24 @@ pub struct Target {
     pub upstream_model: String,
     pub priority: i64,
     pub weight: i64,
+    /// Upstream model accepts image input (vision).
+    pub supports_vision: bool,
+}
+
+impl Target {
+    /// Reason this target cannot serve the request, or None when it can.
+    /// Image input requires an explicitly vision-capable target, so the
+    /// gateway can fail over to one that accepts images instead of paying
+    /// for an upstream round trip that will be rejected.
+    pub fn rejection_reason(&self, request: &ChatRequest) -> Option<String> {
+        if request.has_images() && !self.supports_vision {
+            return Some(format!(
+                "model '{}' does not support vision input",
+                self.upstream_model
+            ));
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +117,7 @@ impl ResolvedRoute {
             ChatMessage {
                 role: "system".to_string(),
                 content: combined,
+                images: Vec::new(),
                 cache_control: None,
             },
         );
@@ -126,7 +145,7 @@ pub async fn resolve(pool: &SqlitePool, alias: &str) -> Result<Option<ResolvedRo
 
     let targets = sqlx::query_as::<_, TargetRow>(
         "SELECT p.id AS provider_id, p.name AS provider_name, p.adapter_type, p.base_url, p.rotation, \
-                rt.upstream_model, rt.priority, rt.weight \
+                rt.upstream_model, rt.priority, rt.weight, rt.supports_vision \
          FROM route_targets rt \
          JOIN providers p ON p.id = rt.provider_id \
          WHERE rt.route_id = ? AND p.enabled = 1 \
@@ -146,6 +165,7 @@ pub async fn resolve(pool: &SqlitePool, alias: &str) -> Result<Option<ResolvedRo
         upstream_model: row.upstream_model,
         priority: row.priority,
         weight: row.weight,
+        supports_vision: row.supports_vision,
     })
     .collect();
 
@@ -168,6 +188,7 @@ struct TargetRow {
     upstream_model: String,
     priority: i64,
     weight: i64,
+    supports_vision: bool,
 }
 
 #[cfg(test)]
@@ -184,6 +205,7 @@ mod tests {
             upstream_model: format!("model-{provider_id}"),
             priority,
             weight,
+            supports_vision: false,
         }
     }
 
@@ -205,6 +227,7 @@ mod tests {
                 .map(|(role, content)| ChatMessage {
                     role: role.to_string(),
                     content: content.to_string(),
+                    images: Vec::new(),
                     cache_control: None,
                 })
                 .collect(),
@@ -288,5 +311,32 @@ mod tests {
             assert_eq!(req.messages.len(), 2);
             assert_eq!(req.messages[0].content, "client rules");
         }
+    }
+
+    #[test]
+    fn vision_gating_rejects_image_input_for_non_vision_target() {
+        let req = request(vec![("user", "describe this")]);
+        assert!(!req.has_images());
+
+        let mut with_image = request(vec![("user", "describe this")]);
+        with_image.messages[0]
+            .images
+            .push(crate::providers::ImagePart {
+                media_type: "image/png".to_string(),
+                data: "aGk=".to_string(),
+                url: None,
+            });
+        assert!(with_image.has_images());
+
+        let plain = target(1, 1, 1);
+        assert_eq!(
+            plain.rejection_reason(&with_image),
+            Some("model 'model-1' does not support vision input".to_string())
+        );
+        assert_eq!(plain.rejection_reason(&req), None);
+
+        let mut vision = target(2, 1, 1);
+        vision.supports_vision = true;
+        assert_eq!(vision.rejection_reason(&with_image), None);
     }
 }
