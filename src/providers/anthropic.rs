@@ -289,6 +289,7 @@ mod tests {
             stream: false,
             max_tokens: None,
             temperature: Some(0.5),
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -303,6 +304,17 @@ mod tests {
         assert_eq!(messages[0]["role"], "user");
         assert_eq!(messages[0]["content"], "hello");
         assert_eq!(body["temperature"], 0.5);
+    }
+
+    #[test]
+    fn body_ignores_openai_style_extras() {
+        let mut request = request();
+        request.extra.insert(
+            "chat_template_kwargs".to_string(),
+            serde_json::json!({"enable_thinking": true}),
+        );
+        let body = build_body(&request, false);
+        assert!(body.get("chat_template_kwargs").is_none());
     }
 
     #[test]

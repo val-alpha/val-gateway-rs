@@ -221,6 +221,26 @@ Streaming responses are SSE; for a quick manual check use `curl.exe -N`
 - The session is an **HttpOnly cookie** valid for 7 days; `POST /admin/ui/logout` clears it.
 - The cookie is not `Secure`, which is fine on localhost but one more reason to keep the gateway behind localhost or a TLS-terminating reverse proxy.
 - The UI's form actions re-call the admin REST handlers with your token; no separate permissions exist.
+## Provider-specific request fields
+
+Extra top-level fields in a `/v1/chat/completions` request are detected
+automatically and forwarded verbatim to openai_compat upstreams. This is how
+provider-specific options such as NVIDIA's `chat_template_kwargs` reach the
+upstream model:
+
+```json
+{
+  "model": "nemotron",
+  "messages": [{ "role": "user", "content": "Hello" }],
+  "chat_template_kwargs": { "enable_thinking": true }
+}
+```
+
+Fields the gateway manages itself (`model`, `messages`, `stream`,
+`max_tokens`, `temperature`) always win and are never overridden by extras.
+The Anthropic and Gemini adapters ignore extras because their upstream
+payload shapes differ.
+
 ## Client key limits
 
 Limits are enforced on every `/v1/*` request (D8): `rpm` (in-memory fixed

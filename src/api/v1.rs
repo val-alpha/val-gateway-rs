@@ -57,6 +57,31 @@ fn random_request_id(prefix: &str) -> String {
     format!("{prefix}-{}", hex::encode(bytes))
 }
 
+/// Top-level fields the canonical ChatRequest manages itself. Anything else
+/// in a client's /v1/chat/completions body is provider-specific (e.g.
+/// NVIDIA's `chat_template_kwargs`) and is forwarded to openai_compat
+/// upstreams verbatim.
+const MANAGED_REQUEST_FIELDS: [&str; 6] = [
+    "model",
+    "messages",
+    "stream",
+    "max_tokens",
+    "temperature",
+    "extra",
+];
+
+fn extra_fields(body: &Value) -> serde_json::Map<String, Value> {
+    let mut extra = serde_json::Map::new();
+    if let Some(object) = body.as_object() {
+        for (key, value) in object {
+            if !MANAGED_REQUEST_FIELDS.contains(&key.as_str()) {
+                extra.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    extra
+}
+
 /// The upstream call a request was served by, for usage logging (Phase 6).
 #[derive(Debug, Clone)]
 struct Served {
@@ -346,9 +371,13 @@ fn exhausted_error(last_failure: &Option<String>) -> ApiError {
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(request): Json<ChatRequest>,
+    Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
     let client_key = auth::require_client_key(&state.db, &headers).await?;
+
+    let mut request: ChatRequest = serde_json::from_value(body.clone())
+        .map_err(|e| ApiError::bad_request(format!("invalid request body: {e}")))?;
+    request.extra = extra_fields(&body);
 
     let route = router::resolve(&state.db, &request.model).await?;
     let Some(route) = route else {
@@ -360,7 +389,6 @@ pub async fn chat_completions(
     if route.targets.is_empty() {
         return Err(ApiError::unavailable("route has no enabled targets"));
     }
-    let mut request = request;
     let session = session_id(&headers, &request);
     route.apply_system_prompt(&mut request);
 
@@ -700,5 +728,36 @@ fn render_anthropic_stream(
         });
         let status: i64 = if upstream_failed { 502 } else { 200 };
         log.write(usage, status).await;
+    }
+}
+
+#[cfg(test)]
+mod extra_field_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extra_fields_captures_unknown_and_skips_managed() {
+        let body = json!({
+            "model": "nemotron",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 1024,
+            "chat_template_kwargs": {"enable_thinking": true},
+            "top_p": 0.95
+        });
+
+        let extra = extra_fields(&body);
+        assert_eq!(extra.len(), 2);
+        assert_eq!(extra["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(extra["top_p"], 0.95);
+        assert!(extra.get("model").is_none());
+        assert!(extra.get("messages").is_none());
+        assert!(extra.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn extra_fields_is_empty_for_managed_only_body() {
+        let body = json!({"model": "x", "messages": [], "stream": true});
+        assert!(extra_fields(&body).is_empty());
     }
 }

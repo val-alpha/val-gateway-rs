@@ -63,6 +63,9 @@ pub fn parse_request(body: &Value) -> Result<ChatRequest, ApiError> {
         stream,
         max_tokens: Some(max_tokens),
         temperature,
+        // The Anthropic-format endpoint has its own fixed payload shape; no
+        // OpenAI-style extras are captured here.
+        extra: serde_json::Map::new(),
     })
 }
 

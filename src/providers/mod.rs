@@ -28,6 +28,13 @@ pub struct ChatRequest {
     pub stream: bool,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
+    /// Provider-specific fields detected in the client request (anything
+    /// outside the managed fields above, e.g. NVIDIA's
+    /// `chat_template_kwargs`). Forwarded verbatim by the openai_compat
+    /// adapter; the anthropic and gemini adapters ignore them because their
+    /// upstream payload shapes differ.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

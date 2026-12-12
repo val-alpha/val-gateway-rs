@@ -41,20 +41,27 @@ pub async fn chat(
 }
 
 /// Builds an OpenAI-shaped body. Cache markers are deliberately dropped:
-/// OpenAI prompt caching is automatic and prefix-based (D5).
+/// OpenAI prompt caching is automatic and prefix-based (D5). Provider-specific
+/// `extra` fields detected in the client request are forwarded verbatim;
+/// managed fields always win because extras never contain them by construction.
 pub fn build_body(request: &ChatRequest, stream: bool) -> Value {
     let messages: Vec<Value> = request
         .messages
         .iter()
         .map(|m| json!({"role": m.role, "content": m.content}))
         .collect();
-    json!({
+    let mut body = json!({
         "model": request.model,
         "messages": messages,
         "max_tokens": request.max_tokens,
         "temperature": request.temperature,
         "stream": stream,
-    })
+    });
+    let object = body.as_object_mut().expect("body is a json object");
+    for (key, value) in &request.extra {
+        object.insert(key.clone(), value.clone());
+    }
+    body
 }
 
 pub fn parse_response(text: &str) -> Result<ChatResponse, ProviderError> {
@@ -201,6 +208,7 @@ fn summarize_error(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::ChatMessage;
     use futures_util::StreamExt;
 
     #[test]
@@ -247,6 +255,59 @@ mod tests {
     #[test]
     fn summarize_falls_back_to_raw_text() {
         assert_eq!(summarize_error("plain failure"), "plain failure");
+    }
+
+    #[test]
+    fn build_body_forwards_extra_fields() {
+        let mut request = ChatRequest {
+            model: "m".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "hi".to_string(),
+                cache_control: None,
+            }],
+            stream: false,
+            max_tokens: Some(64),
+            temperature: Some(1.0),
+            extra: serde_json::Map::new(),
+        };
+        request.extra.insert(
+            "chat_template_kwargs".to_string(),
+            json!({"enable_thinking": true}),
+        );
+        request.extra.insert("top_p".to_string(), json!(0.95));
+
+        let body = build_body(&request, false);
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(body["top_p"], 0.95);
+        // managed fields are untouched
+        assert_eq!(body["model"], "m");
+        assert_eq!(body["max_tokens"], 64);
+        assert_eq!(body["stream"], false);
+    }
+
+    #[test]
+    fn build_body_without_extra_has_no_extra_keys() {
+        let request = ChatRequest {
+            model: "m".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "hi".to_string(),
+                cache_control: None,
+            }],
+            stream: false,
+            max_tokens: None,
+            temperature: None,
+            extra: serde_json::Map::new(),
+        };
+
+        let body = build_body(&request, true);
+        let mut expected: Vec<&str> =
+            vec!["model", "messages", "max_tokens", "temperature", "stream"];
+        expected.sort_unstable();
+        let mut keys: Vec<String> = body.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, expected);
     }
 
     async fn collect_events(chunks: &[&[u8]]) -> Vec<CanonicalEvent> {

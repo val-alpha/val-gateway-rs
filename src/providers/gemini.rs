@@ -276,6 +276,7 @@ mod tests {
             stream: false,
             max_tokens: Some(256),
             temperature: Some(0.2),
+            extra: serde_json::Map::new(),
         }
     }
 
