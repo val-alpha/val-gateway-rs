@@ -15,7 +15,6 @@ use crate::state::AppState;
 use crate::usage;
 
 const COOKIE_NAME: &str = "gw_admin";
-const STYLESHEET: &str = include_str!("../../assets/admin.css");
 
 /// Renders an Askama template to an HTML response.
 fn render<T: Template>(template: T) -> Response {
@@ -184,6 +183,7 @@ struct KeyRow {
 
 struct TargetRow {
     id: i64,
+    provider_id: i64,
     provider_name: String,
     upstream_model: String,
     priority: i64,
@@ -358,7 +358,7 @@ async fn build_dashboard(state: &AppState) -> Result<AdminTemplate, ApiError> {
     .await
     .map_err(db_error)?;
     let target_rows = sqlx::query(
-        "SELECT t.id, t.route_id, p.name AS provider_name, t.upstream_model, t.priority, t.weight \
+        "SELECT t.id, t.route_id, t.provider_id, p.name AS provider_name, t.upstream_model, t.priority, t.weight \
          FROM route_targets t JOIN providers p ON p.id = t.provider_id \
          ORDER BY t.route_id, t.priority, t.id",
     )
@@ -375,6 +375,7 @@ async fn build_dashboard(state: &AppState) -> Result<AdminTemplate, ApiError> {
             .filter(|t| t.get::<i64, _>("route_id") == id)
             .map(|t| TargetRow {
                 id: t.get("id"),
+                provider_id: t.get("provider_id"),
                 provider_name: t.get("provider_name"),
                 upstream_model: t.get("upstream_model"),
                 priority: t.get("priority"),
@@ -465,13 +466,6 @@ async fn build_dashboard(state: &AppState) -> Result<AdminTemplate, ApiError> {
 }
 
 // -------------------------------------------------------------- handlers
-
-pub async fn stylesheet() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        STYLESHEET,
-    )
-}
 
 pub async fn login_form() -> Response {
     render(LoginTemplate {})
@@ -765,6 +759,172 @@ pub async fn delete_client_key(
     guarded!(state, headers);
     let _ = admin::delete_client_key(State(state.clone()), admin_headers(&state), Path(id)).await;
     dashboard_redirect()
+}
+
+// ---------------------------------------------------------- edit handlers
+
+/// Builds an edit body where an empty numeric form field becomes an explicit
+/// JSON null, which clears the nullable column (see admin::explicit_null).
+fn nullable_numeric(
+    form: &HashMap<String, String>,
+    body: &mut Value,
+    field: &str,
+) -> Result<(), ApiError> {
+    if let Some(raw) = form.get(field) {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            body[field] = Value::Null;
+        } else if let Ok(value) = raw.parse::<i64>() {
+            body[field] = json!(value);
+        } else if let Ok(value) = raw.parse::<f64>() {
+            body[field] = json!(value);
+        } else {
+            return Err(ApiError::bad_request(format!("{field} must be a number")));
+        }
+    }
+    Ok(())
+}
+
+pub async fn edit_provider(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    guarded!(state, headers);
+    let body = match form_body(
+        &form,
+        &["name", "adapter_type", "base_url", "rotation"],
+        &[],
+    ) {
+        Ok(body) => body,
+        Err(error) => return error_page(&error.to_string()),
+    };
+    match admin::update_provider(
+        State(state.clone()),
+        admin_headers(&state),
+        Path(id),
+        Json(body),
+    )
+    .await
+    {
+        Ok(_) => dashboard_redirect(),
+        Err(error) => error_page(&error.to_string()),
+    }
+}
+
+pub async fn edit_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    guarded!(state, headers);
+    let body = match form_body(&form, &["status"], &["weight"]) {
+        Ok(body) => body,
+        Err(error) => return error_page(&error.to_string()),
+    };
+    match admin::update_key(
+        State(state.clone()),
+        admin_headers(&state),
+        Path(id),
+        Json(body),
+    )
+    .await
+    {
+        Ok(_) => dashboard_redirect(),
+        Err(error) => error_page(&error.to_string()),
+    }
+}
+
+pub async fn edit_route(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    guarded!(state, headers);
+    let mut body = json!({});
+    if let Some(name) = form.get("name") {
+        body["name"] = json!(name.trim());
+    }
+    // Always present: an emptied textarea clears the stored prompt.
+    body["system_prompt"] = json!(form.get("system_prompt").map(|v| v.trim()).unwrap_or(""));
+    if let Some(mode) = form.get("system_prompt_mode") {
+        body["system_prompt_mode"] = json!(mode.trim());
+    }
+    match admin::update_route(
+        State(state.clone()),
+        admin_headers(&state),
+        Path(id),
+        Json(body),
+    )
+    .await
+    {
+        Ok(_) => dashboard_redirect(),
+        Err(error) => error_page(&error.to_string()),
+    }
+}
+
+pub async fn edit_target(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    guarded!(state, headers);
+    let body = match form_body(
+        &form,
+        &["upstream_model"],
+        &["provider_id", "priority", "weight"],
+    ) {
+        Ok(body) => body,
+        Err(error) => return error_page(&error.to_string()),
+    };
+    match admin::update_target(
+        State(state.clone()),
+        admin_headers(&state),
+        Path(id),
+        Json(body),
+    )
+    .await
+    {
+        Ok(_) => dashboard_redirect(),
+        Err(error) => error_page(&error.to_string()),
+    }
+}
+
+pub async fn edit_client_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    guarded!(state, headers);
+    let mut body = json!({});
+    if let Some(name) = form.get("name") {
+        body["name"] = json!(name.trim());
+    }
+    // Empty means "all routes" (see limits::check), so send it verbatim.
+    if let Some(routes) = form.get("allowed_routes") {
+        body["allowed_routes"] = json!(routes.trim());
+    }
+    for field in ["rpm", "rpd", "monthly_quota", "token_quota", "budget"] {
+        if let Err(error) = nullable_numeric(&form, &mut body, field) {
+            return error_page(&error.to_string());
+        }
+    }
+    match admin::update_client_key(
+        State(state.clone()),
+        admin_headers(&state),
+        Path(id),
+        Json(body),
+    )
+    .await
+    {
+        Ok(_) => dashboard_redirect(),
+        Err(error) => error_page(&error.to_string()),
+    }
 }
 
 pub async fn set_price(

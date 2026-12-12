@@ -11,7 +11,7 @@ mod router;
 mod state;
 mod usage;
 
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{get, patch, post};
 use axum::Router;
 
 #[tokio::main]
@@ -60,7 +60,10 @@ async fn main() -> anyhow::Result<()> {
             "/admin/routes/{id}/targets",
             get(api::admin::list_targets).post(api::admin::create_target),
         )
-        .route("/admin/targets/{id}", delete(api::admin::delete_target))
+        .route(
+            "/admin/targets/{id}",
+            patch(api::admin::update_target).delete(api::admin::delete_target),
+        )
         .route(
             "/admin/client-keys",
             get(api::admin::list_client_keys).post(api::admin::create_client_key),
@@ -76,7 +79,6 @@ async fn main() -> anyhow::Result<()> {
             "/admin/model-prices",
             get(api::admin::list_model_prices).post(api::admin::set_model_price),
         )
-        .route("/assets/admin.css", get(api::web::stylesheet))
         .route("/admin/ui", get(api::web::dashboard))
         .route(
             "/admin/ui/login",
@@ -95,12 +97,19 @@ async fn main() -> anyhow::Result<()> {
             "/admin/ui/providers/{id}/delete",
             post(api::web::delete_provider),
         )
+        .route(
+            "/admin/ui/providers/{id}/edit",
+            post(api::web::edit_provider),
+        )
         .route("/admin/ui/keys/create", post(api::web::create_key))
+        .route("/admin/ui/keys/{id}/edit", post(api::web::edit_key))
         .route("/admin/ui/keys/{id}/delete", post(api::web::delete_key))
         .route("/admin/ui/routes/create", post(api::web::create_route))
         .route("/admin/ui/routes/{id}/toggle", post(api::web::toggle_route))
+        .route("/admin/ui/routes/{id}/edit", post(api::web::edit_route))
         .route("/admin/ui/routes/{id}/delete", post(api::web::delete_route))
         .route("/admin/ui/targets/create", post(api::web::create_target))
+        .route("/admin/ui/targets/{id}/edit", post(api::web::edit_target))
         .route(
             "/admin/ui/targets/{id}/delete",
             post(api::web::delete_target),
@@ -112,6 +121,10 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/admin/ui/client-keys/{id}/toggle",
             post(api::web::toggle_client_key),
+        )
+        .route(
+            "/admin/ui/client-keys/{id}/edit",
+            post(api::web::edit_client_key),
         )
         .route(
             "/admin/ui/client-keys/{id}/delete",

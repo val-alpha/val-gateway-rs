@@ -1,16 +1,11 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Error - val-gateway-rs</title>
-  <link rel="stylesheet" href="/assets/admin.css">
-</head>
-<body class="center-page">
-  <main class="card card-narrow">
-    <h1>Something went wrong</h1>
-    <p class="error-text">{{ message }}</p>
-    <p><a class="btn btn-secondary" href="/admin/ui">Back to dashboard</a></p>
+{% extends "base.html" %}
+{% block title %}Error - val-gateway-rs{% endblock %}
+{% block content %}
+  <main class="flex min-h-screen items-center justify-center px-4">
+    <div class="w-full max-w-sm rounded-lg border border-edge/60 bg-card p-6">
+      <h1 class="font-head text-lg font-semibold tracking-tight">Something went wrong</h1>
+      <p class="mt-2 break-words text-sm text-danger">{{ message }}</p>
+      <a href="/admin/ui" class="mt-4 inline-block rounded-md border border-edge/60 px-3 py-1.5 text-[13px] text-dim transition-colors hover:border-dim hover:text-ink">Back to dashboard</a>
+    </div>
   </main>
-</body>
-</html>
+{% endblock %}

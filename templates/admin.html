@@ -1,55 +1,50 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Admin - val-gateway-rs</title>
-  <link rel="stylesheet" href="/assets/admin.css">
-</head>
-<body>
-  <header class="topbar">
-    <h1>val-gateway-rs <span class="muted">admin</span></h1>
-    <nav>
-      <a href="#usage">Usage</a>
-      <a href="#providers">Providers</a>
-      <a href="#keys">Keys</a>
-      <a href="#routes">Routes</a>
-      <a href="#client-keys">Client keys</a>
-      <a href="#prices">Prices</a>
-      <form method="post" action="/admin/ui/logout" class="inline-form">
-        <button type="submit" class="btn btn-ghost">Sign out</button>
+{% extends "base.html" %}
+{% import "macros.html" as ui %}
+{% block title %}Admin - val-gateway-rs{% endblock %}
+{% block content %}
+  <header class="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-3 border-b border-edge/60 bg-card/80 px-6 py-3 backdrop-blur">
+    <h1 class="font-head text-base font-semibold tracking-tight">val-gateway-rs <span class="font-normal text-dim">admin</span></h1>
+    <nav class="flex flex-wrap items-center gap-4 text-sm">
+      <a href="#usage" class="text-dim transition-colors hover:text-ink">Usage</a>
+      <a href="#providers" class="text-dim transition-colors hover:text-ink">Providers</a>
+      <a href="#keys" class="text-dim transition-colors hover:text-ink">Keys</a>
+      <a href="#routes" class="text-dim transition-colors hover:text-ink">Routes</a>
+      <a href="#client-keys" class="text-dim transition-colors hover:text-ink">Client keys</a>
+      <a href="#prices" class="text-dim transition-colors hover:text-ink">Prices</a>
+      <form method="post" action="/admin/ui/logout" class="inline">
+        <button type="submit" class="rounded-md border border-edge/60 px-3 py-1 text-[13px] text-dim transition-colors hover:border-dim hover:text-ink">Sign out</button>
       </form>
     </nav>
   </header>
 
-  <main class="container">
+  <main class="mx-auto max-w-7xl space-y-6 p-6">
 
-    <section id="usage" class="card">
-      <h2>Usage today <span class="muted small">{{ today }} (UTC)</span></h2>
-      <div class="kpi-strip">
-        <div class="kpi"><span class="kpi-label">Requests</span><span class="kpi-value">{{ totals.requests }}</span></div>
-        <div class="kpi"><span class="kpi-label">Prompt tokens</span><span class="kpi-value">{{ totals.prompt_tokens }}</span></div>
-        <div class="kpi"><span class="kpi-label">Completion tokens</span><span class="kpi-value">{{ totals.completion_tokens }}</span></div>
-        <div class="kpi"><span class="kpi-label">Cache read</span><span class="kpi-value">{{ totals.cache_read_tokens }}</span></div>
-        <div class="kpi"><span class="kpi-label">Cache hit rate</span><span class="kpi-value">{{ totals.cache_hit_rate }}</span></div>
-        <div class="kpi"><span class="kpi-label">Cost</span><span class="kpi-value">{{ totals.cost }}</span></div>
+    <section id="usage" class="rounded-lg border border-edge/60 bg-card p-5">
+      <h2 class="mb-3 font-head text-sm font-semibold uppercase tracking-wide">Usage today <span class="ml-1 text-[12px] font-normal normal-case tracking-normal text-dim">{{ today }} (UTC)</span></h2>
+      <div class="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+        <div class="rounded-md border border-edge/40 bg-panel/60 px-3 py-2"><span class="block text-[11px] uppercase tracking-wide text-dim">Requests</span><span class="font-head text-xl font-semibold">{{ totals.requests }}</span></div>
+        <div class="rounded-md border border-edge/40 bg-panel/60 px-3 py-2"><span class="block text-[11px] uppercase tracking-wide text-dim">Prompt tokens</span><span class="font-head text-xl font-semibold">{{ totals.prompt_tokens }}</span></div>
+        <div class="rounded-md border border-edge/40 bg-panel/60 px-3 py-2"><span class="block text-[11px] uppercase tracking-wide text-dim">Completion tokens</span><span class="font-head text-xl font-semibold">{{ totals.completion_tokens }}</span></div>
+        <div class="rounded-md border border-edge/40 bg-panel/60 px-3 py-2"><span class="block text-[11px] uppercase tracking-wide text-dim">Cache read</span><span class="font-head text-xl font-semibold">{{ totals.cache_read_tokens }}</span></div>
+        <div class="rounded-md border border-edge/40 bg-panel/60 px-3 py-2"><span class="block text-[11px] uppercase tracking-wide text-dim">Cache hit rate</span><span class="font-head text-xl font-semibold">{{ totals.cache_hit_rate }}</span></div>
+        <div class="rounded-md border border-edge/40 bg-panel/60 px-3 py-2"><span class="block text-[11px] uppercase tracking-wide text-dim">Cost</span><span class="font-head text-xl font-semibold">{{ totals.cost }}</span></div>
       </div>
       {% if usage.is_empty() %}
-        <p class="muted">No requests logged today.</p>
+        <p class="text-sm text-dim">No requests logged today.</p>
       {% else %}
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Model</th><th>Requests</th><th>Prompt</th><th>Completion</th><th>Cache read</th><th>Hit rate</th><th>Cost</th></tr></thead>
+        <div class="overflow-x-auto">
+          <table class="w-full border-collapse text-[13px]">
+            <thead><tr>{{ ui::th(label="Model") }}{{ ui::th(label="Requests") }}{{ ui::th(label="Prompt") }}{{ ui::th(label="Completion") }}{{ ui::th(label="Cache read") }}{{ ui::th(label="Hit rate") }}{{ ui::th(label="Cost") }}</tr></thead>
             <tbody>
             {% for row in usage %}
-              <tr>
-                <td class="mono">{{ row.model }}</td>
-                <td>{{ row.requests }}</td>
-                <td>{{ row.prompt_tokens }}</td>
-                <td>{{ row.completion_tokens }}</td>
-                <td>{{ row.cache_read_tokens }}</td>
-                <td>{{ row.cache_hit_rate }}</td>
-                <td>{{ row.cost }}</td>
+              <tr class="transition-colors hover:bg-panel/50">
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2 font-head">{{ row.model }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ row.requests }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ row.prompt_tokens }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ row.completion_tokens }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ row.cache_read_tokens }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ row.cache_hit_rate }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ row.cost }}</td>
               </tr>
             {% endfor %}
             </tbody>
@@ -58,80 +53,106 @@
       {% endif %}
     </section>
 
-    <section id="providers" class="card">
-      <h2>Providers</h2>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Name</th><th>Adapter</th><th>Base URL</th><th>Rotation</th><th>Keys</th><th>Status</th><th>Actions</th></tr></thead>
+    <section id="providers" class="rounded-lg border border-edge/60 bg-card p-5">
+      <h2 class="mb-3 font-head text-sm font-semibold uppercase tracking-wide">Providers</h2>
+      <div class="overflow-x-auto">
+        <table class="w-full border-collapse text-[13px]">
+          <thead><tr>{{ ui::th(label="Name") }}{{ ui::th(label="Adapter") }}{{ ui::th(label="Base URL") }}{{ ui::th(label="Rotation") }}{{ ui::th(label="Keys") }}{{ ui::th(label="Status") }}{{ ui::th(label="Actions") }}</tr></thead>
           <tbody>
           {% for provider in providers %}
-            <tr>
-              <td>{{ provider.name }}</td>
-              <td><span class="badge">{{ provider.adapter_type }}</span></td>
-              <td class="mono small-text">{{ provider.base_url }}</td>
-              <td>{{ provider.rotation }}</td>
-              <td>{{ provider.key_count }}</td>
-              <td>{% if provider.enabled %}<span class="badge badge-ok">enabled</span>{% else %}<span class="badge badge-off">disabled</span>{% endif %}</td>
-              <td class="actions">
-                <form method="post" action="/admin/ui/providers/{{ provider.id }}/toggle" class="inline-form">
-                  <button type="submit" class="btn btn-small">{% if provider.enabled %}Disable{% else %}Enable{% endif %}</button>
-                </form>
-                <form method="post" action="/admin/ui/providers/{{ provider.id }}/delete" class="inline-form">
-                  <button type="submit" class="btn btn-small btn-danger">Delete</button>
-                </form>
+            <tr class="transition-colors hover:bg-panel/50">
+              <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ provider.name }}</td>
+              <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ ui::badge(text=provider.adapter_type) }}</td>
+              <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2 font-head text-[12px] text-dim">{{ provider.base_url }}</td>
+              <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ provider.rotation }}</td>
+              <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ provider.key_count }}</td>
+              <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{% if provider.enabled %}{{ ui::badge_ok(text="enabled") }}{% else %}{{ ui::badge_off(text="disabled") }}{% endif %}</td>
+              <td class="border-b border-edge/40 px-3 py-2">
+                <div class="flex items-start gap-2">
+                  <form method="post" action="/admin/ui/providers/{{ provider.id }}/toggle" class="inline">{{ ui::btn_toggle(enabled=provider.enabled) }}</form>
+                  <form method="post" action="/admin/ui/providers/{{ provider.id }}/delete" class="inline">{{ ui::btn_delete(text="Delete") }}</form>
+                  <details class="min-w-0">
+                    {{ ui::edit_summary() }}
+                    <form method="post" action="/admin/ui/providers/{{ provider.id }}/edit" class="mt-2 w-64 space-y-2 rounded-md border border-edge/40 bg-panel p-2">
+                      <div>{{ ui::label(for_id="prov-{{ provider.id }}-name", text="Name") }}<input id="prov-{{ provider.id }}-name" name="name" value="{{ provider.name }}" required class="{{ ui::input_cls() }}"></div>
+                      <div>{{ ui::label(for_id="prov-{{ provider.id }}-adapter", text="Adapter") }}
+                        <select id="prov-{{ provider.id }}-adapter" name="adapter_type" class="{{ ui::input_cls() }}">
+                          {% for adapter in ["openai_compat", "anthropic", "gemini"] %}<option value="{{ adapter }}" {% if provider.adapter_type == *adapter %}selected{% endif %}>{{ adapter }}</option>{% endfor %}
+                        </select>
+                      </div>
+                      <div>{{ ui::label(for_id="prov-{{ provider.id }}-url", text="Base URL") }}<input id="prov-{{ provider.id }}-url" name="base_url" value="{{ provider.base_url }}" required class="{{ ui::input_cls() }}"></div>
+                      <div>{{ ui::label(for_id="prov-{{ provider.id }}-rotation", text="Rotation") }}
+                        <select id="prov-{{ provider.id }}-rotation" name="rotation" class="{{ ui::input_cls() }}">
+                          {% for rotation in ["round_robin", "weighted", "least_used"] %}<option value="{{ rotation }}" {% if provider.rotation == *rotation %}selected{% endif %}>{{ rotation }}</option>{% endfor %}
+                        </select>
+                      </div>
+                      {{ ui::btn_save(text="Save") }}
+                    </form>
+                  </details>
+                </div>
               </td>
             </tr>
           {% endfor %}
           </tbody>
         </table>
       </div>
-      <details class="add-panel">
-        <summary>Add provider</summary>
-        <form method="post" action="/admin/ui/providers/create" class="grid-form">
-          <div><label for="prov-name">Name</label><input id="prov-name" name="name" required></div>
-          <div>
-            <label for="prov-adapter">Adapter</label>
-            <select id="prov-adapter" name="adapter_type">
+      <details class="mt-4">
+        <summary class="cursor-pointer text-sm text-dim transition-colors hover:text-ink">Add provider</summary>
+        <form method="post" action="/admin/ui/providers/create" class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div>{{ ui::label(for_id="prov-name", text="Name") }}<input id="prov-name" name="name" required class="{{ ui::input_cls() }}"></div>
+          <div>{{ ui::label(for_id="prov-adapter", text="Adapter") }}
+            <select id="prov-adapter" name="adapter_type" class="{{ ui::input_cls() }}">
               <option value="openai_compat">openai_compat</option>
               <option value="anthropic">anthropic</option>
               <option value="gemini">gemini</option>
             </select>
           </div>
-          <div><label for="prov-url">Base URL</label><input id="prov-url" name="base_url" placeholder="https://api.example.com/v1" required></div>
-          <div>
-            <label for="prov-rotation">Rotation</label>
-            <select id="prov-rotation" name="rotation">
+          <div>{{ ui::label(for_id="prov-url", text="Base URL") }}<input id="prov-url" name="base_url" placeholder="https://api.example.com/v1" required class="{{ ui::input_cls() }}"></div>
+          <div>{{ ui::label(for_id="prov-rotation", text="Rotation") }}
+            <select id="prov-rotation" name="rotation" class="{{ ui::input_cls() }}">
               <option value="round_robin">round_robin</option>
               <option value="weighted">weighted</option>
               <option value="least_used">least_used</option>
             </select>
           </div>
-          <div class="form-submit"><button type="submit" class="btn btn-primary">Create</button></div>
+          <div class="flex items-end sm:col-span-2 lg:col-span-4">{{ ui::btn_primary(text="Create") }}</div>
         </form>
       </details>
     </section>
 
-    <section id="keys" class="card">
-      <h2>Upstream keys</h2>
+    <section id="keys" class="rounded-lg border border-edge/60 bg-card p-5">
+      <h2 class="mb-3 font-head text-sm font-semibold uppercase tracking-wide">Upstream keys</h2>
       {% if keys.is_empty() %}
-        <p class="muted">No upstream keys yet.</p>
+        <p class="text-sm text-dim">No upstream keys yet.</p>
       {% else %}
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>ID</th><th>Provider</th><th>Weight</th><th>Status</th><th>Requests</th><th>Errors</th><th>Actions</th></tr></thead>
+        <div class="overflow-x-auto">
+          <table class="w-full border-collapse text-[13px]">
+            <thead><tr>{{ ui::th(label="ID") }}{{ ui::th(label="Provider") }}{{ ui::th(label="Weight") }}{{ ui::th(label="Status") }}{{ ui::th(label="Requests") }}{{ ui::th(label="Errors") }}{{ ui::th(label="Actions") }}</tr></thead>
             <tbody>
             {% for key in keys %}
-              <tr>
-                <td class="mono">{{ key.id }}</td>
-                <td>{{ key.provider_name }}</td>
-                <td>{{ key.weight }}</td>
-                <td>{% if key.cooling_down %}<span class="badge badge-warn">cooldown</span>{% elif key.status == "disabled" %}<span class="badge badge-off">disabled</span>{% else %}<span class="badge badge-ok">active</span>{% endif %}</td>
-                <td>{{ key.total_requests }}</td>
-                <td>{{ key.total_errors }}</td>
-                <td class="actions">
-                  <form method="post" action="/admin/ui/keys/{{ key.id }}/delete" class="inline-form">
-                    <button type="submit" class="btn btn-small btn-danger">Delete</button>
-                  </form>
+              <tr class="transition-colors hover:bg-panel/50">
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2 font-head">{{ key.id }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ key.provider_name }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ key.weight }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{% if key.cooling_down %}{{ ui::badge_warn(text="cooldown") }}{% elif key.status == "disabled" %}{{ ui::badge_off(text="disabled") }}{% else %}{{ ui::badge_ok(text="active") }}{% endif %}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ key.total_requests }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ key.total_errors }}</td>
+                <td class="border-b border-edge/40 px-3 py-2">
+                  <div class="flex items-start gap-2">
+                    <form method="post" action="/admin/ui/keys/{{ key.id }}/delete" class="inline">{{ ui::btn_delete(text="Delete") }}</form>
+                    <details class="min-w-0">
+                      {{ ui::edit_summary() }}
+                      <form method="post" action="/admin/ui/keys/{{ key.id }}/edit" class="mt-2 w-56 space-y-2 rounded-md border border-edge/40 bg-panel p-2">
+                        <div>{{ ui::label(for_id="key-{{ key.id }}-weight", text="Weight") }}<input id="key-{{ key.id }}-weight" name="weight" type="number" min="1" value="{{ key.weight }}" class="{{ ui::input_cls() }}"></div>
+                        <div>{{ ui::label(for_id="key-{{ key.id }}-status", text="Status (active clears cooldown)") }}
+                          <select id="key-{{ key.id }}-status" name="status" class="{{ ui::input_cls() }}">
+                            {% for status in ["active", "disabled"] %}<option value="{{ status }}" {% if key.status == *status %}selected{% endif %}>{{ status }}</option>{% endfor %}
+                          </select>
+                        </div>
+                        {{ ui::btn_save(text="Save") }}
+                      </form>
+                    </details>
+                  </div>
                 </td>
               </tr>
             {% endfor %}
@@ -139,175 +160,216 @@
           </table>
         </div>
       {% endif %}
-      <details class="add-panel">
-        <summary>Add key</summary>
-        <form method="post" action="/admin/ui/keys/create" class="grid-form">
-          <div>
-            <label for="key-provider-id">Provider</label>
-            <select id="key-provider-id" name="provider_id">
+      <details class="mt-4">
+        <summary class="cursor-pointer text-sm text-dim transition-colors hover:text-ink">Add key</summary>
+        <form method="post" action="/admin/ui/keys/create" class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div>{{ ui::label(for_id="key-provider-id", text="Provider") }}
+            <select id="key-provider-id" name="provider_id" class="{{ ui::input_cls() }}">
               {% for option in provider_options %}<option value="{{ option.id }}">{{ option.label }}</option>{% endfor %}
             </select>
           </div>
-          <div><label for="key-api">API key</label><input id="key-api" name="api_key" required></div>
-          <div><label for="key-weight">Weight</label><input id="key-weight" name="weight" type="number" min="1" value="1"></div>
-          <div class="form-submit"><button type="submit" class="btn btn-primary">Add</button></div>
+          <div>{{ ui::label(for_id="key-api", text="API key") }}<input id="key-api" name="api_key" required class="{{ ui::input_cls() }}"></div>
+          <div>{{ ui::label(for_id="key-weight", text="Weight") }}<input id="key-weight" name="weight" type="number" min="1" value="1" class="{{ ui::input_cls() }}"></div>
+          <div class="flex items-end sm:col-span-2 lg:col-span-4">{{ ui::btn_primary(text="Add") }}</div>
         </form>
       </details>
     </section>
 
-    <section id="routes" class="card">
-      <h2>Routes</h2>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Name</th><th>Prompt mode</th><th>System prompt</th><th>Targets</th><th>Status</th><th>Actions</th></tr></thead>
+    <section id="routes" class="rounded-lg border border-edge/60 bg-card p-5">
+      <h2 class="mb-3 font-head text-sm font-semibold uppercase tracking-wide">Routes</h2>
+      <div class="overflow-x-auto">
+        <table class="w-full table-fixed border-collapse text-[13px]">
+          <colgroup><col class="w-[14%]"><col class="w-[12%]"><col class="w-[30%]"><col class="w-[22%]"><col class="w-[10%]"><col class="w-[12%]"></colgroup>
+          <thead><tr>{{ ui::th(label="Name") }}{{ ui::th(label="Prompt mode") }}{{ ui::th(label="System prompt") }}{{ ui::th(label="Targets") }}{{ ui::th(label="Status") }}{{ ui::th(label="Actions") }}</tr></thead>
           <tbody>
           {% for route in routes %}
-            <tr>
-              <td>{{ route.name }}</td>
-              <td><span class="badge">{{ route.system_prompt_mode }}</span></td>
-              <td class="small-text">{{ route.system_prompt }}</td>
-              <td>
-                <ul class="target-list">
+            <tr class="align-top transition-colors hover:bg-panel/50">
+              <td class="break-words border-b border-edge/40 px-3 py-2">{{ route.name }}</td>
+              <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ ui::badge(text=route.system_prompt_mode) }}</td>
+              <td class="border-b border-edge/40 px-3 py-2 text-[12px] text-dim">{% if !route.system_prompt.is_empty() %}<p class="line-clamp-3 whitespace-normal break-words" title="{{ route.system_prompt }}">{{ route.system_prompt }}</p>{% else %}<span class="text-dim/60">none</span>{% endif %}</td>
+              <td class="border-b border-edge/40 px-3 py-2">
+                <ul class="space-y-1">
                 {% for target in route.targets %}
-                  <li class="mono small-text">{{ target.provider_name }}:{{ target.upstream_model }} (p{{ target.priority }}/w{{ target.weight }})
-                    <form method="post" action="/admin/ui/targets/{{ target.id }}/delete" class="inline-form">
-                      <button type="submit" class="btn btn-tiny btn-danger" aria-label="Delete target {{ target.id }}">x</button>
-                    </form>
+                  <li class="font-head text-[12px] text-dim">
+                    <div class="flex items-center gap-1.5">{{ target.provider_name }}:{{ target.upstream_model }} (p{{ target.priority }}/w{{ target.weight }})
+                      <form method="post" action="/admin/ui/targets/{{ target.id }}/delete" class="inline">{{ ui::btn_delete_tiny(aria="Delete target") }}</form>
+                    </div>
+                    <details class="min-w-0">
+                      {{ ui::edit_summary() }}
+                      <form method="post" action="/admin/ui/targets/{{ target.id }}/edit" class="mt-1 w-56 space-y-2 rounded-md border border-edge/40 bg-panel p-2">
+                        <div>{{ ui::label(for_id="target-{{ target.id }}-provider", text="Provider") }}
+                          <select id="target-{{ target.id }}-provider" name="provider_id" class="{{ ui::input_cls() }}">
+                            {% for option in provider_options %}<option value="{{ option.id }}" {% if option.id == target.provider_id %}selected{% endif %}>{{ option.label }}</option>{% endfor %}
+                          </select>
+                        </div>
+                        <div>{{ ui::label(for_id="target-{{ target.id }}-model", text="Upstream model") }}<input id="target-{{ target.id }}-model" name="upstream_model" value="{{ target.upstream_model }}" required class="{{ ui::input_cls() }}"></div>
+                        <div class="grid grid-cols-2 gap-2">
+                          <div>{{ ui::label(for_id="target-{{ target.id }}-priority", text="Priority") }}<input id="target-{{ target.id }}-priority" name="priority" type="number" value="{{ target.priority }}" class="{{ ui::input_cls() }}"></div>
+                          <div>{{ ui::label(for_id="target-{{ target.id }}-weight", text="Weight") }}<input id="target-{{ target.id }}-weight" name="weight" type="number" value="{{ target.weight }}" class="{{ ui::input_cls() }}"></div>
+                        </div>
+                        {{ ui::btn_save(text="Save") }}
+                      </form>
+                    </details>
                   </li>
                 {% endfor %}
                 </ul>
               </td>
-              <td>{% if route.enabled %}<span class="badge badge-ok">enabled</span>{% else %}<span class="badge badge-off">disabled</span>{% endif %}</td>
-              <td class="actions">
-                <form method="post" action="/admin/ui/routes/{{ route.id }}/toggle" class="inline-form">
-                  <button type="submit" class="btn btn-small">{% if route.enabled %}Disable{% else %}Enable{% endif %}</button>
-                </form>
-                <form method="post" action="/admin/ui/routes/{{ route.id }}/delete" class="inline-form">
-                  <button type="submit" class="btn btn-small btn-danger">Delete</button>
-                </form>
+              <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{% if route.enabled %}{{ ui::badge_ok(text="enabled") }}{% else %}{{ ui::badge_off(text="disabled") }}{% endif %}</td>
+              <td class="border-b border-edge/40 px-3 py-2">
+                <div class="flex items-start gap-2">
+                  <form method="post" action="/admin/ui/routes/{{ route.id }}/toggle" class="inline">{{ ui::btn_toggle(enabled=route.enabled) }}</form>
+                  <form method="post" action="/admin/ui/routes/{{ route.id }}/delete" class="inline">{{ ui::btn_delete(text="Delete") }}</form>
+                  <details class="min-w-0">
+                    {{ ui::edit_summary() }}
+                    <form method="post" action="/admin/ui/routes/{{ route.id }}/edit" class="mt-2 w-64 space-y-2 rounded-md border border-edge/40 bg-panel p-2">
+                      <div>{{ ui::label(for_id="route-{{ route.id }}-name", text="Name (alias)") }}<input id="route-{{ route.id }}-name" name="name" value="{{ route.name }}" required class="{{ ui::input_cls() }}"></div>
+                      <div>{{ ui::label(for_id="route-{{ route.id }}-mode", text="Prompt mode") }}
+                        <select id="route-{{ route.id }}-mode" name="system_prompt_mode" class="{{ ui::input_cls() }}">
+                          {% for mode in ["off", "prepend", "replace"] %}<option value="{{ mode }}" {% if route.system_prompt_mode == *mode %}selected{% endif %}>{{ mode }}</option>{% endfor %}
+                        </select>
+                      </div>
+                      <div>{{ ui::label(for_id="route-{{ route.id }}-prompt", text="System prompt (empty clears it)") }}<textarea id="route-{{ route.id }}-prompt" name="system_prompt" rows="4" class="{{ ui::input_cls() }} resize-y">{{ route.system_prompt }}</textarea></div>
+                      {{ ui::btn_save(text="Save") }}
+                    </form>
+                  </details>
+                </div>
               </td>
             </tr>
           {% endfor %}
           </tbody>
         </table>
       </div>
-      <details class="add-panel">
-        <summary>Add route</summary>
-        <form method="post" action="/admin/ui/routes/create" class="grid-form">
-          <div><label for="route-name">Name (alias)</label><input id="route-name" name="name" required></div>
-          <div>
-            <label for="route-mode">Prompt mode</label>
-            <select id="route-mode" name="system_prompt_mode">
+      <details class="mt-4">
+        <summary class="cursor-pointer text-sm text-dim transition-colors hover:text-ink">Add route</summary>
+        <form method="post" action="/admin/ui/routes/create" class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div>{{ ui::label(for_id="route-name", text="Name (alias)") }}<input id="route-name" name="name" required class="{{ ui::input_cls() }}"></div>
+          <div>{{ ui::label(for_id="route-mode", text="Prompt mode") }}
+            <select id="route-mode" name="system_prompt_mode" class="{{ ui::input_cls() }}">
               <option value="off">off</option>
               <option value="prepend">prepend</option>
               <option value="replace">replace</option>
             </select>
           </div>
-          <div class="span-2"><label for="route-prompt">System prompt</label><input id="route-prompt" name="system_prompt"></div>
-          <div class="form-submit"><button type="submit" class="btn btn-primary">Create</button></div>
+          <div class="sm:col-span-2 lg:col-span-2">{{ ui::label(for_id="route-prompt", text="System prompt") }}<textarea id="route-prompt" name="system_prompt" rows="3" placeholder="Optional. Leave empty for none." class="{{ ui::input_cls() }} resize-y"></textarea></div>
+          <div class="flex items-end sm:col-span-2 lg:col-span-4">{{ ui::btn_primary(text="Create") }}</div>
         </form>
       </details>
-      <details class="add-panel">
-        <summary>Add target</summary>
-        <form method="post" action="/admin/ui/targets/create" class="grid-form">
-          <div>
-            <label for="target-route">Route</label>
-            <select id="target-route" name="route_id">
+      <details class="mt-2">
+        <summary class="cursor-pointer text-sm text-dim transition-colors hover:text-ink">Add target</summary>
+        <form method="post" action="/admin/ui/targets/create" class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          <div>{{ ui::label(for_id="target-route", text="Route") }}
+            <select id="target-route" name="route_id" class="{{ ui::input_cls() }}">
               {% for option in route_options %}<option value="{{ option.id }}">{{ option.label }}</option>{% endfor %}
             </select>
           </div>
-          <div>
-            <label for="target-provider">Provider</label>
-            <select id="target-provider" name="provider_id">
+          <div>{{ ui::label(for_id="target-provider", text="Provider") }}
+            <select id="target-provider" name="provider_id" class="{{ ui::input_cls() }}">
               {% for option in provider_options %}<option value="{{ option.id }}">{{ option.label }}</option>{% endfor %}
             </select>
           </div>
-          <div><label for="target-model">Upstream model</label><input id="target-model" name="upstream_model" required></div>
-          <div><label for="target-priority">Priority</label><input id="target-priority" name="priority" type="number" value="1"></div>
-          <div><label for="target-weight">Weight</label><input id="target-weight" name="weight" type="number" value="1"></div>
-          <div class="form-submit"><button type="submit" class="btn btn-primary">Add</button></div>
+          <div>{{ ui::label(for_id="target-model", text="Upstream model") }}<input id="target-model" name="upstream_model" required class="{{ ui::input_cls() }}"></div>
+          <div>{{ ui::label(for_id="target-priority", text="Priority") }}<input id="target-priority" name="priority" type="number" value="1" class="{{ ui::input_cls() }}"></div>
+          <div>{{ ui::label(for_id="target-weight", text="Weight") }}<input id="target-weight" name="weight" type="number" value="1" class="{{ ui::input_cls() }}"></div>
+          <div class="flex items-end lg:col-span-5">{{ ui::btn_primary(text="Add") }}</div>
         </form>
       </details>
     </section>
 
-    <section id="client-keys" class="card">
-      <h2>Client keys</h2>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Name</th><th>RPM</th><th>RPD</th><th>Monthly req</th><th>Token quota</th><th>Budget</th><th>Routes</th><th>Month usage</th><th>Status</th><th>Actions</th></tr></thead>
+    <section id="client-keys" class="rounded-lg border border-edge/60 bg-card p-5">
+      <h2 class="mb-3 font-head text-sm font-semibold uppercase tracking-wide">Client keys</h2>
+      <div class="overflow-x-auto">
+        <table class="w-full border-collapse text-[13px]">
+          <thead><tr>{{ ui::th(label="Name") }}{{ ui::th(label="RPM") }}{{ ui::th(label="RPD") }}{{ ui::th(label="Monthly req") }}{{ ui::th(label="Token quota") }}{{ ui::th(label="Budget") }}{{ ui::th(label="Routes") }}{{ ui::th(label="Month usage") }}{{ ui::th(label="Status") }}{{ ui::th(label="Actions") }}</tr></thead>
           <tbody>
           {% for client_key in client_keys %}
-            <tr>
-              <td>{{ client_key.name }}</td>
-              <td>{{ client_key.rpm }}</td>
-              <td>{{ client_key.rpd }}</td>
-              <td>{{ client_key.monthly_quota }}</td>
-              <td>{{ client_key.token_quota }}</td>
-              <td>{{ client_key.budget }}</td>
-              <td class="mono small-text">{{ client_key.allowed_routes }}</td>
-              <td>{{ client_key.month_requests }} req / {{ client_key.month_tokens }} tok / {{ client_key.month_cost }}</td>
-              <td>{% if client_key.enabled %}<span class="badge badge-ok">enabled</span>{% else %}<span class="badge badge-off">disabled</span>{% endif %}</td>
-              <td class="actions">
-                <form method="post" action="/admin/ui/client-keys/{{ client_key.id }}/toggle" class="inline-form">
-                  <button type="submit" class="btn btn-small">{% if client_key.enabled %}Disable{% else %}Enable{% endif %}</button>
-                </form>
-                <form method="post" action="/admin/ui/client-keys/{{ client_key.id }}/delete" class="inline-form">
-                  <button type="submit" class="btn btn-small btn-danger">Delete</button>
-                </form>
+            <tr class="transition-colors hover:bg-panel/50">
+              <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ client_key.name }}</td>
+              <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ client_key.rpm }}</td>
+              <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ client_key.rpd }}</td>
+              <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ client_key.monthly_quota }}</td>
+              <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ client_key.token_quota }}</td>
+              <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ client_key.budget }}</td>
+              <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2 font-head text-[12px] text-dim">{{ client_key.allowed_routes }}</td>
+              <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ client_key.month_requests }} req / {{ client_key.month_tokens }} tok / {{ client_key.month_cost }}</td>
+              <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{% if client_key.enabled %}{{ ui::badge_ok(text="enabled") }}{% else %}{{ ui::badge_off(text="disabled") }}{% endif %}</td>
+              <td class="border-b border-edge/40 px-3 py-2">
+                <div class="flex items-start gap-2">
+                  <form method="post" action="/admin/ui/client-keys/{{ client_key.id }}/toggle" class="inline">{{ ui::btn_toggle(enabled=client_key.enabled) }}</form>
+                  <form method="post" action="/admin/ui/client-keys/{{ client_key.id }}/delete" class="inline">{{ ui::btn_delete(text="Delete") }}</form>
+                  <details class="min-w-0">
+                    {{ ui::edit_summary() }}
+                    <form method="post" action="/admin/ui/client-keys/{{ client_key.id }}/edit" class="mt-2 w-64 space-y-2 rounded-md border border-edge/40 bg-panel p-2">
+                      <div>{{ ui::label(for_id="ck-{{ client_key.id }}-name", text="Name") }}<input id="ck-{{ client_key.id }}-name" name="name" value="{{ client_key.name }}" required class="{{ ui::input_cls() }}"></div>
+                      <div class="grid grid-cols-2 gap-2">
+                        <div>{{ ui::label(for_id="ck-{{ client_key.id }}-rpm", text="RPM") }}<input id="ck-{{ client_key.id }}-rpm" name="rpm" type="number" min="1" {% if client_key.rpm != "-" %}value="{{ client_key.rpm }}"{% endif %} class="{{ ui::input_cls() }}"></div>
+                        <div>{{ ui::label(for_id="ck-{{ client_key.id }}-rpd", text="RPD") }}<input id="ck-{{ client_key.id }}-rpd" name="rpd" type="number" min="1" {% if client_key.rpd != "-" %}value="{{ client_key.rpd }}"{% endif %} class="{{ ui::input_cls() }}"></div>
+                      </div>
+                      <div class="grid grid-cols-2 gap-2">
+                        <div>{{ ui::label(for_id="ck-{{ client_key.id }}-monthly", text="Monthly requests") }}<input id="ck-{{ client_key.id }}-monthly" name="monthly_quota" type="number" min="1" {% if client_key.monthly_quota != "-" %}value="{{ client_key.monthly_quota }}"{% endif %} class="{{ ui::input_cls() }}"></div>
+                        <div>{{ ui::label(for_id="ck-{{ client_key.id }}-tokens", text="Token quota") }}<input id="ck-{{ client_key.id }}-tokens" name="token_quota" type="number" min="1" {% if client_key.token_quota != "-" %}value="{{ client_key.token_quota }}"{% endif %} class="{{ ui::input_cls() }}"></div>
+                      </div>
+                      <div class="grid grid-cols-2 gap-2">
+                        <div>{{ ui::label(for_id="ck-{{ client_key.id }}-budget", text="Budget") }}<input id="ck-{{ client_key.id }}-budget" name="budget" type="number" step="0.01" min="0" {% if client_key.budget != "-" %}value="{{ client_key.budget }}"{% endif %} class="{{ ui::input_cls() }}"></div>
+                        <div>{{ ui::label(for_id="ck-{{ client_key.id }}-routes", text="Routes (empty = all)") }}<input id="ck-{{ client_key.id }}-routes" name="allowed_routes" value="{{ client_key.allowed_routes }}" class="{{ ui::input_cls() }}"></div>
+                      </div>
+                      <p class="text-[11px] text-dim">Empty quota field clears the limit.</p>
+                      {{ ui::btn_save(text="Save") }}
+                    </form>
+                  </details>
+                </div>
               </td>
             </tr>
           {% endfor %}
           </tbody>
         </table>
       </div>
-      <details class="add-panel">
-        <summary>Add client key</summary>
-        <form method="post" action="/admin/ui/client-keys/create" class="grid-form">
-          <div><label for="ck-name">Name</label><input id="ck-name" name="name" required></div>
-          <div><label for="ck-rpm">RPM</label><input id="ck-rpm" name="rpm" type="number" min="1"></div>
-          <div><label for="ck-rpd">RPD</label><input id="ck-rpd" name="rpd" type="number" min="1"></div>
-          <div><label for="ck-monthly">Monthly requests</label><input id="ck-monthly" name="monthly_quota" type="number" min="1"></div>
-          <div><label for="ck-tokens">Token quota</label><input id="ck-tokens" name="token_quota" type="number" min="1"></div>
-          <div><label for="ck-budget">Budget</label><input id="ck-budget" name="budget" type="number" step="0.01" min="0"></div>
-          <div><label for="ck-routes">Allowed routes (comma separated, empty = all)</label><input id="ck-routes" name="allowed_routes"></div>
-          <div class="form-submit"><button type="submit" class="btn btn-primary">Create</button></div>
+      <details class="mt-4">
+        <summary class="cursor-pointer text-sm text-dim transition-colors hover:text-ink">Add client key</summary>
+        <form method="post" action="/admin/ui/client-keys/create" class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div>{{ ui::label(for_id="ck-name", text="Name") }}<input id="ck-name" name="name" required class="{{ ui::input_cls() }}"></div>
+          <div>{{ ui::label(for_id="ck-rpm", text="RPM") }}<input id="ck-rpm" name="rpm" type="number" min="1" class="{{ ui::input_cls() }}"></div>
+          <div>{{ ui::label(for_id="ck-rpd", text="RPD") }}<input id="ck-rpd" name="rpd" type="number" min="1" class="{{ ui::input_cls() }}"></div>
+          <div>{{ ui::label(for_id="ck-monthly", text="Monthly requests") }}<input id="ck-monthly" name="monthly_quota" type="number" min="1" class="{{ ui::input_cls() }}"></div>
+          <div>{{ ui::label(for_id="ck-tokens", text="Token quota") }}<input id="ck-tokens" name="token_quota" type="number" min="1" class="{{ ui::input_cls() }}"></div>
+          <div>{{ ui::label(for_id="ck-budget", text="Budget") }}<input id="ck-budget" name="budget" type="number" step="0.01" min="0" class="{{ ui::input_cls() }}"></div>
+          <div>{{ ui::label(for_id="ck-routes", text="Allowed routes (comma separated, empty = all)") }}<input id="ck-routes" name="allowed_routes" class="{{ ui::input_cls() }}"></div>
+          <div class="flex items-end sm:col-span-2 lg:col-span-4">{{ ui::btn_primary(text="Create") }}</div>
         </form>
       </details>
     </section>
 
-    <section id="prices" class="card">
-      <h2>Model prices <span class="muted small">per million tokens</span></h2>
+    <section id="prices" class="rounded-lg border border-edge/60 bg-card p-5">
+      <h2 class="mb-3 font-head text-sm font-semibold uppercase tracking-wide">Model prices <span class="ml-1 text-[12px] font-normal normal-case tracking-normal text-dim">per million tokens</span></h2>
       {% if prices.is_empty() %}
-        <p class="muted">No prices configured; logged cost will be 0.</p>
+        <p class="text-sm text-dim">No prices configured; logged cost will be 0.</p>
       {% else %}
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Model</th><th>Input</th><th>Output</th><th>Cached input</th></tr></thead>
+        <div class="overflow-x-auto">
+          <table class="w-full border-collapse text-[13px]">
+            <thead><tr>{{ ui::th(label="Model") }}{{ ui::th(label="Input") }}{{ ui::th(label="Output") }}{{ ui::th(label="Cached input") }}</tr></thead>
             <tbody>
             {% for price in prices %}
-              <tr>
-                <td class="mono">{{ price.model }}</td>
-                <td>{{ price.input_per_million }}</td>
-                <td>{{ price.output_per_million }}</td>
-                <td>{{ price.cached_per_million }}</td>
+              <tr class="transition-colors hover:bg-panel/50">
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2 font-head">{{ price.model }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ price.input_per_million }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ price.output_per_million }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ price.cached_per_million }}</td>
               </tr>
             {% endfor %}
             </tbody>
           </table>
         </div>
       {% endif %}
-      <details class="add-panel">
-        <summary>Set price</summary>
-        <form method="post" action="/admin/ui/prices/set" class="grid-form">
-          <div><label for="price-model">Model</label><input id="price-model" name="model" required></div>
-          <div><label for="price-in">Input</label><input id="price-in" name="input_per_million" type="number" step="any" min="0" required></div>
-          <div><label for="price-out">Output</label><input id="price-out" name="output_per_million" type="number" step="any" min="0" required></div>
-          <div><label for="price-cached">Cached input</label><input id="price-cached" name="cached_input_per_million" type="number" step="any" min="0"></div>
-          <div class="form-submit"><button type="submit" class="btn btn-primary">Save</button></div>
+      <details class="mt-4">
+        <summary class="cursor-pointer text-sm text-dim transition-colors hover:text-ink">Set price</summary>
+        <form method="post" action="/admin/ui/prices/set" class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div>{{ ui::label(for_id="price-model", text="Model") }}<input id="price-model" name="model" required class="{{ ui::input_cls() }}"></div>
+          <div>{{ ui::label(for_id="price-in", text="Input") }}<input id="price-in" name="input_per_million" type="number" step="any" min="0" required class="{{ ui::input_cls() }}"></div>
+          <div>{{ ui::label(for_id="price-out", text="Output") }}<input id="price-out" name="output_per_million" type="number" step="any" min="0" required class="{{ ui::input_cls() }}"></div>
+          <div>{{ ui::label(for_id="price-cached", text="Cached input") }}<input id="price-cached" name="cached_input_per_million" type="number" step="any" min="0" class="{{ ui::input_cls() }}"></div>
+          <div class="flex items-end sm:col-span-2 lg:col-span-4">{{ ui::btn_primary(text="Save") }}</div>
         </form>
       </details>
     </section>
 
   </main>
-</body>
-</html>
+{% endblock %}

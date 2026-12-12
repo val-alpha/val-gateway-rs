@@ -1,17 +1,12 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Client key created - val-gateway-rs</title>
-  <link rel="stylesheet" href="/assets/admin.css">
-</head>
-<body class="center-page">
-  <main class="card card-narrow">
-    <h1>Client key created</h1>
-    <p class="muted">Copy the key for <strong>{{ name }}</strong> now. It is stored only as a hash and cannot be shown again.</p>
-    <p><code class="key-reveal">{{ key }}</code></p>
-    <p><a class="btn btn-secondary" href="/admin/ui">Back to dashboard</a></p>
+{% extends "base.html" %}
+{% block title %}Client key created - val-gateway-rs{% endblock %}
+{% block content %}
+  <main class="flex min-h-screen items-center justify-center px-4">
+    <div class="w-full max-w-sm rounded-lg border border-edge/60 bg-card p-6">
+      <h1 class="font-head text-lg font-semibold tracking-tight">Client key created</h1>
+      <p class="mt-1 text-sm text-dim">Copy the key for <strong>{{ name }}</strong> now. It is stored only as a hash and cannot be shown again.</p>
+      <code class="mt-3 block select-all break-all rounded-md border border-edge/40 bg-panel/60 px-2.5 py-2 font-head text-[12px] text-accent">{{ key }}</code>
+      <a href="/admin/ui" class="mt-4 inline-block rounded-md border border-edge/60 px-3 py-1.5 text-[13px] text-dim transition-colors hover:border-dim hover:text-ink">Back to dashboard</a>
+    </div>
   </main>
-</body>
-</html>
+{% endblock %}

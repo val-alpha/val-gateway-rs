@@ -1,0 +1,23 @@
+{# Shared Tailwind class fragments for the admin UI. #}
+
+{# Dense table header cell. #}
+{% macro th(label) %}<th class="border-b border-edge/60 px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wider text-dim">{{ label }}</th>{% endmacro %}
+
+{# Form controls. #}
+{% macro label(for_id, text) %}<label for="{{ for_id }}" class="mb-1 block text-[12px] text-dim">{{ text }}</label>{% endmacro %}
+
+{% macro input_cls() %}w-full rounded-md border border-edge/60 bg-base px-2.5 py-1.5 text-[13px] text-ink transition-colors focus:outline-none focus:ring-2 focus:ring-white/70{% endmacro %}
+
+{# Status badges. #}
+{% macro badge(text) %}<span class="inline-block rounded-full bg-panel px-2 py-0.5 font-head text-[11px] text-ink">{{ text }}</span>{% endmacro %}
+{% macro badge_ok(text) %}<span class="inline-block rounded-full bg-accent/20 px-2 py-0.5 font-head text-[11px] text-accent">{{ text }}</span>{% endmacro %}
+{% macro badge_off(text) %}<span class="inline-block rounded-full bg-panel px-2 py-0.5 font-head text-[11px] text-dim">{{ text }}</span>{% endmacro %}
+{% macro badge_warn(text) %}<span class="inline-block rounded-full bg-warn/20 px-2 py-0.5 font-head text-[11px] text-warn">{{ text }}</span>{% endmacro %}
+
+{# Buttons. #}
+{% macro btn_primary(text) %}<button type="submit" class="rounded-md bg-accent px-3 py-1.5 text-[13px] font-medium text-base transition-colors hover:bg-accent/80">{{ text }}</button>{% endmacro %}
+{% macro btn_save(text) %}<button type="submit" class="rounded-md bg-accent px-2.5 py-1 text-[12px] font-medium text-base transition-colors hover:bg-accent/80">{{ text }}</button>{% endmacro %}
+{% macro edit_summary() %}<summary class="cursor-pointer text-[12px] text-dim transition-colors hover:text-ink">Edit</summary>{% endmacro %}
+{% macro btn_toggle(enabled) %}<button type="submit" class="rounded-md border border-edge/60 px-2.5 py-1 text-[12px] text-dim transition-colors hover:border-dim hover:text-ink">{% if enabled %}Disable{% else %}Enable{% endif %}</button>{% endmacro %}
+{% macro btn_delete(text) %}<button type="submit" class="rounded-md border border-danger/40 px-2.5 py-1 text-[12px] text-danger transition-colors hover:bg-danger/10">{{ text }}</button>{% endmacro %}
+{% macro btn_delete_tiny(aria) %}<button type="submit" aria-label="{{ aria }}" class="rounded border border-danger/40 px-1.5 text-[11px] leading-5 text-danger transition-colors hover:bg-danger/10">x</button>{% endmacro %}

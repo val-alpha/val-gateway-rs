@@ -58,6 +58,16 @@ fn optional_string(body: &Value, field: &str) -> Result<Option<String>, ApiError
     }
 }
 
+/// True when the field is explicitly present as JSON null in the request
+/// body. Absent and null are different for PATCH: absent (or null to the
+/// optional_* helpers) keeps the stored value, while an explicit null on a
+/// nullable column means "clear it".
+fn explicit_null(body: &Value, field: &str) -> bool {
+    body.as_object()
+        .and_then(|o| o.get(field))
+        .is_some_and(|v| v.is_null())
+}
+
 fn optional_bool(body: &Value, field: &str) -> Result<Option<bool>, ApiError> {
     match &body[field] {
         Value::Null => Ok(None),
@@ -646,6 +656,66 @@ pub async fn delete_target(
     Ok(Json(json!({"deleted": id})))
 }
 
+pub async fn update_target(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers)?;
+
+    let row = sqlx::query(
+        "SELECT provider_id, upstream_model, priority, weight FROM route_targets WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(db_error)?
+    .ok_or_else(|| ApiError::not_found(format!("target {id} not found")))?;
+
+    let mut provider_id: i64 = row.get("provider_id");
+    let mut upstream_model: String = row.get("upstream_model");
+    let mut priority: i64 = row.get("priority");
+    let mut weight: i64 = row.get("weight");
+
+    if let Some(value) = optional_i64(&body, "provider_id")? {
+        provider_id = value;
+    }
+    if let Some(value) = optional_string(&body, "upstream_model")? {
+        upstream_model = value;
+    }
+    if let Some(value) = optional_i64(&body, "priority")? {
+        priority = value;
+    }
+    if let Some(value) = optional_i64(&body, "weight")? {
+        weight = value;
+    }
+
+    let result = sqlx::query(
+        "UPDATE route_targets SET provider_id = ?, upstream_model = ?, priority = ?, weight = ? WHERE id = ?",
+    )
+    .bind(provider_id)
+    .bind(&upstream_model)
+    .bind(priority)
+    .bind(weight)
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| {
+        if is_foreign_key_violation(&e) {
+            ApiError::bad_request("provider does not exist")
+        } else {
+            db_error(e)
+        }
+    })?;
+
+    if result.rows_affected() == 0 {
+        return Err(ApiError::not_found(format!("target {id} not found")));
+    }
+
+    Ok(Json(json!({"id": id})))
+}
+
 // -------------------------------------------------------------- client keys
 
 fn client_key_rows(rows: &[sqlx::sqlite::SqliteRow]) -> Vec<Value> {
@@ -760,24 +830,38 @@ pub async fn update_client_key(
     }
     if let Some(value) = optional_i64(&body, "expires_at")? {
         expires_at = Some(value);
+    } else if explicit_null(&body, "expires_at") {
+        expires_at = None;
     }
     if let Some(value) = optional_i64(&body, "rpm")? {
         rpm = Some(value);
+    } else if explicit_null(&body, "rpm") {
+        rpm = None;
     }
     if let Some(value) = optional_i64(&body, "rpd")? {
         rpd = Some(value);
+    } else if explicit_null(&body, "rpd") {
+        rpd = None;
     }
     if let Some(value) = optional_i64(&body, "monthly_quota")? {
         monthly_quota = Some(value);
+    } else if explicit_null(&body, "monthly_quota") {
+        monthly_quota = None;
     }
     if let Some(value) = optional_i64(&body, "token_quota")? {
         token_quota = Some(value);
+    } else if explicit_null(&body, "token_quota") {
+        token_quota = None;
     }
     if let Some(value) = optional_f64(&body, "budget")? {
         budget = Some(value);
+    } else if explicit_null(&body, "budget") {
+        budget = None;
     }
     if let Some(value) = optional_string(&body, "allowed_routes")? {
         allowed_routes = Some(value);
+    } else if explicit_null(&body, "allowed_routes") {
+        allowed_routes = None;
     }
 
     sqlx::query(
