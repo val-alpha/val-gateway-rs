@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use askama::Template;
-use axum::extract::{Form, Path, State};
+use axum::extract::{Form, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::Json;
@@ -174,6 +174,8 @@ struct ProviderRow {
     rotation: String,
     enabled: bool,
     key_count: i64,
+    key_active: i64,
+    key_cooldown: i64,
 }
 
 struct KeyRow {
@@ -231,11 +233,38 @@ struct PriceRow {
     input_per_million: String,
     output_per_million: String,
     cached_per_million: String,
+    cached_input_per_million: String,
 }
 
 struct OptionRow {
     id: i64,
     label: String,
+}
+
+/// One day of the request trend (last 14 days), for the SVG bar chart and
+/// its accessible data table.
+struct TrendPoint {
+    day: String,
+    day_short: String,
+    requests: i64,
+    total_tokens: i64,
+    cost: String,
+    bar_height: u32,
+}
+
+/// One row of the recent request log viewer.
+struct LogRow {
+    created_at: String,
+    route: String,
+    provider: String,
+    model: String,
+    status: i64,
+    status_class: String,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    cache_read_tokens: i64,
+    cost: String,
+    latency_ms: i64,
 }
 
 #[derive(Template)]
@@ -244,6 +273,13 @@ struct AdminTemplate {
     today: String,
     usage: Vec<UsageRow>,
     totals: Totals,
+    history_from: String,
+    history_to: String,
+    history_group_by: String,
+    history_usage: Vec<UsageRow>,
+    history_totals: Totals,
+    trend: Vec<TrendPoint>,
+    logs: Vec<LogRow>,
     providers: Vec<ProviderRow>,
     keys: Vec<KeyRow>,
     routes: Vec<RouteRow>,
@@ -294,14 +330,16 @@ async fn context_limits(db: &sqlx::SqlitePool) -> Result<HashMap<String, i64>, s
         .collect())
 }
 
-async fn build_dashboard(state: &AppState) -> Result<AdminTemplate, ApiError> {
-    let today: String = sqlx::query_scalar("SELECT date('now')")
-        .fetch_one(&state.db)
-        .await
-        .map_err(db_error)?;
-
-    let limits = context_limits(&state.db).await.map_err(db_error)?;
-    let summary = usage::summary(&state.db, "model", &today, &today)
+/// Builds usage rows and totals for one period, including the per-model
+/// context headroom notes (empty for groups that are not a model name).
+async fn usage_section(
+    db: &sqlx::SqlitePool,
+    group_by: &str,
+    from: &str,
+    to: &str,
+    limits: &HashMap<String, i64>,
+) -> Result<(Vec<UsageRow>, Totals), ApiError> {
+    let summary = usage::summary(db, group_by, from, to)
         .await
         .map_err(db_error)?;
     let mut usage_rows = Vec::new();
@@ -366,10 +404,150 @@ async fn build_dashboard(state: &AppState) -> Result<AdminTemplate, ApiError> {
             totals.cache_read_tokens as f64 / totals.prompt_tokens as f64 * 100.0
         );
     }
+    Ok((usage_rows, totals))
+}
+
+/// Validates a date filter value through SQLite's date() (NULL when invalid),
+/// falling back to the default. Keeps arbitrary query strings out of SQL.
+async fn sanitize_date(db: &sqlx::SqlitePool, raw: Option<&String>, fallback: &str) -> String {
+    let value = match raw {
+        Some(value) => value.trim(),
+        None => return fallback.to_string(),
+    };
+    if value.is_empty() {
+        return fallback.to_string();
+    }
+    let parsed: Option<Option<String>> = sqlx::query_scalar("SELECT CAST(date(?) AS TEXT)")
+        .bind(value)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .and_then(|row| row.into_iter().next());
+    match parsed {
+        Some(Some(date)) if !date.is_empty() => date,
+        _ => fallback.to_string(),
+    }
+}
+
+/// The group_by dimension for the history table; unknown values fall back.
+fn sanitize_group_by(raw: Option<&String>) -> String {
+    match raw.map(|value| value.trim()) {
+        Some("provider") => "provider".to_string(),
+        Some("route") => "route".to_string(),
+        Some("client_key") => "client_key".to_string(),
+        _ => "model".to_string(),
+    }
+}
+
+async fn build_dashboard(
+    state: &AppState,
+    raw_from: Option<&String>,
+    raw_to: Option<&String>,
+    raw_group_by: Option<&String>,
+) -> Result<AdminTemplate, ApiError> {
+    let today: String = sqlx::query_scalar("SELECT date('now')")
+        .fetch_one(&state.db)
+        .await
+        .map_err(db_error)?;
+    let history_to = sanitize_date(&state.db, raw_to, &today).await;
+    let default_from: String = sqlx::query_scalar("SELECT date('now', '-6 days')")
+        .fetch_one(&state.db)
+        .await
+        .map_err(db_error)?;
+    let history_from = sanitize_date(&state.db, raw_from, &default_from).await;
+    let history_group_by = sanitize_group_by(raw_group_by);
+
+    let limits = context_limits(&state.db).await.map_err(db_error)?;
+    let (usage_rows, totals) = usage_section(&state.db, "model", &today, &today, &limits).await?;
+    let (history_usage, history_totals) = usage_section(
+        &state.db,
+        &history_group_by,
+        &history_from,
+        &history_to,
+        &limits,
+    )
+    .await?;
+
+    let trend_rows = sqlx::query(
+        "SELECT date(created_at) AS day, COUNT(*) AS requests, \
+                COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS total_tokens, \
+                COALESCE(SUM(cost), 0.0) AS cost \
+         FROM request_logs \
+         WHERE date(created_at) >= date('now', '-13 days') \
+         GROUP BY day ORDER BY day",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(db_error)?;
+    let max_requests = trend_rows
+        .iter()
+        .map(|row| row.get::<i64, _>("requests"))
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let trend = trend_rows
+        .iter()
+        .map(|row| {
+            let day = row.get::<String, _>("day");
+            let requests = row.get::<i64, _>("requests");
+            let height = (requests as f64 / max_requests as f64 * 96.0).round() as u32;
+            TrendPoint {
+                day_short: day.get(5..).unwrap_or(&day).to_string(),
+                day,
+                requests,
+                total_tokens: row.get("total_tokens"),
+                cost: format!("{:.4}", row.get::<f64, _>("cost")),
+                bar_height: height.max(if requests > 0 { 4 } else { 0 }),
+            }
+        })
+        .collect();
+
+    let log_rows = sqlx::query(
+        "SELECT route, model, provider, client_key_id, prompt_tokens, \
+                completion_tokens, cache_read_tokens, cost, latency_ms, status, created_at \
+         FROM request_logs ORDER BY id DESC LIMIT 50",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(db_error)?;
+    let logs = log_rows
+        .iter()
+        .map(|row| {
+            let status = row.get::<i64, _>("status");
+            let status_class = if status < 400 {
+                "ok"
+            } else if status < 500 {
+                "warn"
+            } else {
+                "danger"
+            };
+            LogRow {
+                created_at: row
+                    .get::<String, _>("created_at")
+                    .get(..19)
+                    .unwrap_or("")
+                    .to_string(),
+                route: row.get("route"),
+                provider: row
+                    .get::<Option<String>, _>("provider")
+                    .unwrap_or_else(|| "-".to_string()),
+                model: row.get("model"),
+                status,
+                status_class: status_class.to_string(),
+                prompt_tokens: row.get("prompt_tokens"),
+                completion_tokens: row.get("completion_tokens"),
+                cache_read_tokens: row.get("cache_read_tokens"),
+                cost: format!("{:.4}", row.get::<f64, _>("cost")),
+                latency_ms: row.get("latency_ms"),
+            }
+        })
+        .collect();
 
     let provider_rows = sqlx::query(
         "SELECT p.id, p.name, p.adapter_type, p.base_url, p.rotation, p.enabled, \
-                (SELECT COUNT(*) FROM api_keys k WHERE k.provider_id = p.id) AS key_count \
+                (SELECT COUNT(*) FROM api_keys k WHERE k.provider_id = p.id) AS key_count, \
+                (SELECT COUNT(*) FROM api_keys k WHERE k.provider_id = p.id AND k.status = 'active') AS key_active, \
+                (SELECT COUNT(*) FROM api_keys k WHERE k.provider_id = p.id AND k.status = 'cooldown') AS key_cooldown \
          FROM providers p ORDER BY p.id",
     )
     .fetch_all(&state.db)
@@ -388,6 +566,8 @@ async fn build_dashboard(state: &AppState) -> Result<AdminTemplate, ApiError> {
             rotation: row.get("rotation"),
             enabled: row.get::<i64, _>("enabled") == 1,
             key_count: row.get("key_count"),
+            key_active: row.get("key_active"),
+            key_cooldown: row.get("key_cooldown"),
         });
         provider_options.push(OptionRow { id, label: name });
     }
@@ -521,6 +701,7 @@ async fn build_dashboard(state: &AppState) -> Result<AdminTemplate, ApiError> {
                 input_per_million: format!("{:.4}", row.get::<f64, _>("input_per_million")),
                 output_per_million: format!("{:.4}", row.get::<f64, _>("output_per_million")),
                 cached_per_million: optional_f64_label(cached),
+                cached_input_per_million: cached.map(|v| v.to_string()).unwrap_or_default(),
             }
         })
         .collect();
@@ -529,6 +710,13 @@ async fn build_dashboard(state: &AppState) -> Result<AdminTemplate, ApiError> {
         today,
         usage: usage_rows,
         totals,
+        history_from,
+        history_to,
+        history_group_by,
+        history_usage,
+        history_totals,
+        trend,
+        logs,
         providers,
         keys,
         routes,
@@ -564,11 +752,22 @@ pub async fn logout() -> Response {
 }
 
 /// GET /admin/ui: the whole admin dashboard on one page.
-pub async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+pub async fn dashboard(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
     if !is_admin(&state, &headers) {
         return login_redirect();
     }
-    match build_dashboard(&state).await {
+    match build_dashboard(
+        &state,
+        params.get("from"),
+        params.get("to"),
+        params.get("group_by"),
+    )
+    .await
+    {
         Ok(template) => render(template),
         Err(error) => error_page(&error.to_string()),
     }
@@ -1081,7 +1280,12 @@ mod tests {
     #[tokio::test]
     async fn dashboard_requires_cookie() {
         let state = app_state().await;
-        let response = dashboard(State(state.clone()), HeaderMap::new()).await;
+        let response = dashboard(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(HashMap::new()),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
     }
 
@@ -1138,7 +1342,7 @@ mod tests {
         .await
         .unwrap();
 
-        let response = dashboard(State(state.clone()), headers).await;
+        let response = dashboard(State(state.clone()), headers, Query(HashMap::new())).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await

@@ -1,16 +1,27 @@
 {% extends "base.html" %}
 {% import "macros.html" as ui %}
-{% block title %}Admin - val-gateway-rs{% endblock %}
+{% block title %}Admin - Val Gateway{% endblock %}
 {% block content %}
   <header class="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-3 border-b border-edge/60 bg-card/80 px-6 py-3 backdrop-blur">
-    <h1 class="font-head text-base font-semibold tracking-tight">val-gateway-rs <span class="font-normal text-dim">admin</span></h1>
+    <div class="flex items-center gap-3">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" class="h-6 w-6 text-accent" aria-hidden="true">
+        <circle cx="4" cy="12" r="2.4"></circle>
+        <circle cx="20" cy="4.5" r="2.2"></circle>
+        <circle cx="20" cy="19.5" r="2.2"></circle>
+        <path d="M6.2 11.2 17.9 5.1M6.2 12.8 17.9 18.9"></path>
+      </svg>
+      <h1 class="brand-glow font-head text-base font-semibold tracking-tight">Val Gateway <span class="font-normal text-dim">admin</span></h1>
+    </div>
     <nav class="flex flex-wrap items-center gap-4 text-sm">
       <a href="#usage" class="text-dim transition-colors hover:text-ink">Usage</a>
+      <a href="#trend" class="text-dim transition-colors hover:text-ink">Trend</a>
+      <a href="#history" class="text-dim transition-colors hover:text-ink">History</a>
       <a href="#providers" class="text-dim transition-colors hover:text-ink">Providers</a>
       <a href="#keys" class="text-dim transition-colors hover:text-ink">Keys</a>
       <a href="#routes" class="text-dim transition-colors hover:text-ink">Routes</a>
       <a href="#client-keys" class="text-dim transition-colors hover:text-ink">Client keys</a>
       <a href="#prices" class="text-dim transition-colors hover:text-ink">Prices</a>
+      <a href="#logs" class="text-dim transition-colors hover:text-ink">Logs</a>
       <form method="post" action="/admin/ui/logout" class="inline">
         <button type="submit" class="rounded-md border border-edge/60 px-3 py-1 text-[13px] text-dim transition-colors hover:border-dim hover:text-ink">Sign out</button>
       </form>
@@ -56,6 +67,86 @@
       {% endif %}
     </section>
 
+    <section id="trend" class="rounded-lg border border-edge/60 bg-card p-5">
+      <h2 class="mb-3 font-head text-sm font-semibold uppercase tracking-wide">Request trend <span class="ml-1 text-[12px] font-normal normal-case tracking-normal text-dim">last 14 days (UTC)</span></h2>
+      {% if trend.is_empty() %}
+        <p class="text-sm text-dim">No requests logged in the last 14 days.</p>
+      {% else %}
+        <div class="overflow-x-auto">
+          <svg viewBox="0 0 {{ trend.len() * 30 }} 132" role="img" aria-label="Bar chart of requests per day over the last 14 days; exact figures follow in the table below" class="min-w-full">
+            {% for point in trend %}
+              <rect x="{{ loop.index0 * 30 + 6 }}" y="{{ 100 - point.bar_height }}" width="18" height="{{ point.bar_height }}" rx="2" class="fill-accent/70 hover:fill-accent">
+                <title>{{ point.day }}: {{ point.requests }} requests, {{ point.total_tokens }} tokens, {{ point.cost }}</title>
+              </rect>
+              <text x="{{ loop.index0 * 30 + 15 }}" y="116" text-anchor="middle" class="fill-dim" font-size="9" font-family="Fira Code, monospace">{{ point.day_short }}</text>
+            {% endfor %}
+            <line x1="0" y1="100.5" x2="{{ trend.len() * 30 }}" y2="100.5" class="stroke-edge/60"></line>
+          </svg>
+        </div>
+        <div class="mt-4 overflow-x-auto">
+          <table class="w-full border-collapse text-[13px]">
+            <caption class="sr-only">Requests, tokens, and cost per day over the last 14 days</caption>
+            <thead><tr>{{ ui::th(label="Day") }}{{ ui::th(label="Requests") }}{{ ui::th(label="Tokens") }}{{ ui::th(label="Cost") }}</tr></thead>
+            <tbody>
+            {% for point in trend %}
+              <tr class="transition-colors hover:bg-panel/50">
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2 font-head">{{ point.day }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ point.requests }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ point.total_tokens }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ point.cost }}</td>
+              </tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% endif %}
+    </section>
+
+    <section id="history" class="rounded-lg border border-edge/60 bg-card p-5">
+      <h2 class="mb-3 font-head text-sm font-semibold uppercase tracking-wide">Usage history</h2>
+      <form method="get" action="/admin/ui" class="mb-4 flex flex-wrap items-end gap-3">
+        <div>{{ ui::label(for_id="hist-from", text="From (UTC)") }}<input id="hist-from" name="from" type="date" value="{{ history_from }}" class="{{ ui::input_cls() }}"></div>
+        <div>{{ ui::label(for_id="hist-to", text="To (UTC)") }}<input id="hist-to" name="to" type="date" value="{{ history_to }}" class="{{ ui::input_cls() }}"></div>
+        <div>{{ ui::label(for_id="hist-group", text="Group by") }}
+          <select id="hist-group" name="group_by" class="{{ ui::input_cls() }}">
+            {% for dim in ["model", "provider", "route", "client_key"] %}
+              <option value="{{ dim }}" {% if history_group_by == *dim %}selected{% endif %}>{{ dim }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <button type="submit" class="cursor-pointer rounded-md bg-accent px-3 py-1.5 text-[13px] font-medium text-base transition-colors hover:bg-accent/80">Apply</button>
+      </form>
+      <div class="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+        <div class="rounded-md border border-edge/40 bg-panel/60 px-3 py-2"><span class="block text-[11px] uppercase tracking-wide text-dim">Requests</span><span class="font-head text-xl font-semibold">{{ history_totals.requests }}</span></div>
+        <div class="rounded-md border border-edge/40 bg-panel/60 px-3 py-2"><span class="block text-[11px] uppercase tracking-wide text-dim">Prompt tokens</span><span class="font-head text-xl font-semibold">{{ history_totals.prompt_tokens }}</span></div>
+        <div class="rounded-md border border-edge/40 bg-panel/60 px-3 py-2"><span class="block text-[11px] uppercase tracking-wide text-dim">Completion tokens</span><span class="font-head text-xl font-semibold">{{ history_totals.completion_tokens }}</span></div>
+        <div class="rounded-md border border-edge/40 bg-panel/60 px-3 py-2"><span class="block text-[11px] uppercase tracking-wide text-dim">Cache read</span><span class="font-head text-xl font-semibold">{{ history_totals.cache_read_tokens }}</span></div>
+        <div class="rounded-md border border-edge/40 bg-panel/60 px-3 py-2"><span class="block text-[11px] uppercase tracking-wide text-dim">Cost</span><span class="font-head text-xl font-semibold">{{ history_totals.cost }}</span></div>
+      </div>
+      {% if history_usage.is_empty() %}
+        <p class="text-sm text-dim">No requests logged between {{ history_from }} and {{ history_to }}.</p>
+      {% else %}
+        <div class="overflow-x-auto">
+          <table class="w-full border-collapse text-[13px]">
+            <thead><tr>{{ ui::th(label=history_group_by) }}{{ ui::th(label="Requests") }}{{ ui::th(label="Prompt") }}{{ ui::th(label="Completion") }}{{ ui::th(label="Cache read") }}{{ ui::th(label="Hit rate") }}{{ ui::th(label="Cost") }}</tr></thead>
+            <tbody>
+            {% for row in history_usage %}
+              <tr class="transition-colors hover:bg-panel/50">
+                <td class="border-b border-edge/40 px-3 py-2 font-head">{{ row.model }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ row.requests }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ row.prompt_tokens }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ row.completion_tokens }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ row.cache_read_tokens }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ row.cache_hit_rate }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ row.cost }}</td>
+              </tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% endif %}
+    </section>
+
     <section id="providers" class="rounded-lg border border-edge/60 bg-card p-5">
       <h2 class="mb-3 font-head text-sm font-semibold uppercase tracking-wide">Providers</h2>
       <div class="overflow-x-auto">
@@ -67,8 +158,14 @@
               <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ provider.name }}</td>
               <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ ui::badge(text=provider.adapter_type) }}</td>
               <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2 font-head text-[12px] text-dim">{{ provider.base_url }}</td>
-              <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ provider.rotation }}</td>
-              <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ provider.key_count }}</td>
+              <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ ui::badge(text=provider.rotation) }}</td>
+              <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">
+                <span class="font-head">{{ provider.key_count }} key{% if provider.key_count != 1 %}s{% endif %}</span>
+                {% if provider.key_count > 0 %}
+                  <span class="ml-1 inline-block rounded-full bg-accent/20 px-2 py-0.5 font-head text-[11px] text-accent" title="Keys ready to serve">{{ provider.key_active }} active</span>
+                  {% if provider.key_cooldown > 0 %}<span class="ml-1 inline-block rounded-full bg-warn/20 px-2 py-0.5 font-head text-[11px] text-warn" title="Keys cooling down after failures">{{ provider.key_cooldown }} cooldown</span>{% endif %}
+                {% endif %}
+              </td>
               <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{% if provider.enabled %}{{ ui::badge_ok(text="enabled") }}{% else %}{{ ui::badge_off(text="disabled") }}{% endif %}</td>
               <td class="border-b border-edge/40 px-3 py-2">
                 <div class="flex items-start gap-2">
@@ -361,7 +458,7 @@
       {% else %}
         <div class="overflow-x-auto">
           <table class="w-full border-collapse text-[13px]">
-            <thead><tr>{{ ui::th(label="Model") }}{{ ui::th(label="Input") }}{{ ui::th(label="Output") }}{{ ui::th(label="Cached input") }}</tr></thead>
+            <thead><tr>{{ ui::th(label="Model") }}{{ ui::th(label="Input") }}{{ ui::th(label="Output") }}{{ ui::th(label="Cached input") }}{{ ui::th(label="Actions") }}</tr></thead>
             <tbody>
             {% for price in prices %}
               <tr class="transition-colors hover:bg-panel/50">
@@ -369,6 +466,18 @@
                 <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ price.input_per_million }}</td>
                 <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ price.output_per_million }}</td>
                 <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ price.cached_per_million }}</td>
+                <td class="border-b border-edge/40 px-3 py-2">
+                  <details class="min-w-0">
+                    {{ ui::edit_summary() }}
+                    <form method="post" action="/admin/ui/prices/set" class="mt-2 w-56 space-y-2 rounded-md border border-edge/40 bg-panel p-2">
+                      <input type="hidden" name="model" value="{{ price.model }}">
+                      <div>{{ ui::label(for_id="price-{{ price.model }}-in", text="Input") }}<input id="price-{{ price.model }}-in" name="input_per_million" type="number" step="any" min="0" value="{{ price.input_per_million }}" required class="{{ ui::input_cls() }}"></div>
+                      <div>{{ ui::label(for_id="price-{{ price.model }}-out", text="Output") }}<input id="price-{{ price.model }}-out" name="output_per_million" type="number" step="any" min="0" value="{{ price.output_per_million }}" required class="{{ ui::input_cls() }}"></div>
+                      <div>{{ ui::label(for_id="price-{{ price.model }}-cached", text="Cached input (empty clears)") }}<input id="price-{{ price.model }}-cached" name="cached_input_per_million" type="number" step="any" min="0" value="{{ price.cached_input_per_million }}" class="{{ ui::input_cls() }}"></div>
+                      {{ ui::btn_save(text="Save") }}
+                    </form>
+                  </details>
+                </td>
               </tr>
             {% endfor %}
             </tbody>
@@ -385,6 +494,35 @@
           <div class="flex items-end sm:col-span-2 lg:col-span-4">{{ ui::btn_primary(text="Save") }}</div>
         </form>
       </details>
+    </section>
+
+    <section id="logs" class="rounded-lg border border-edge/60 bg-card p-5">
+      <h2 class="mb-3 font-head text-sm font-semibold uppercase tracking-wide">Recent requests <span class="ml-1 text-[12px] font-normal normal-case tracking-normal text-dim">latest 50</span></h2>
+      {% if logs.is_empty() %}
+        <p class="text-sm text-dim">No requests logged yet.</p>
+      {% else %}
+        <div class="overflow-x-auto">
+          <table class="w-full border-collapse text-[13px]">
+            <thead><tr>{{ ui::th(label="Time (UTC)") }}{{ ui::th(label="Route") }}{{ ui::th(label="Provider") }}{{ ui::th(label="Model") }}{{ ui::th(label="Status") }}{{ ui::th(label="Prompt") }}{{ ui::th(label="Completion") }}{{ ui::th(label="Cache read") }}{{ ui::th(label="Cost") }}{{ ui::th(label="Latency") }}</tr></thead>
+            <tbody>
+            {% for log in logs %}
+              <tr class="transition-colors hover:bg-panel/50">
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2 font-head text-[12px] text-dim">{{ log.created_at }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ log.route }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2 text-dim">{{ log.provider }}</td>
+                <td class="border-b border-edge/40 px-3 py-2 font-head text-[12px]">{{ log.model }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{% if log.status_class == "ok" %}<span class="inline-block rounded-full bg-accent/20 px-2 py-0.5 font-head text-[11px] text-accent">{{ log.status }}</span>{% elif log.status_class == "warn" %}<span class="inline-block rounded-full bg-warn/20 px-2 py-0.5 font-head text-[11px] text-warn">{{ log.status }}</span>{% else %}<span class="inline-block rounded-full bg-danger/20 px-2 py-0.5 font-head text-[11px] text-danger">{{ log.status }}</span>{% endif %}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ log.prompt_tokens }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ log.completion_tokens }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ log.cache_read_tokens }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ log.cost }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ log.latency_ms }} ms</td>
+              </tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% endif %}
     </section>
 
   </main>

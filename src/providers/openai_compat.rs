@@ -108,6 +108,13 @@ pub fn build_body(request: &ChatRequest, stream: bool) -> Value {
     if let Some(choice) = &request.tool_choice {
         object.insert("tool_choice".to_string(), choice.clone());
     }
+    // Streaming upstreams omit usage unless explicitly asked (OpenAI wire
+    // format), which would leave stream request logs without token counts.
+    // A client-provided stream_options in extra wins, as for every extra
+    // field.
+    if stream && !request.extra.contains_key("stream_options") {
+        object.insert("stream_options".to_string(), json!({"include_usage": true}));
+    }
     for (key, value) in &request.extra {
         object.insert(key.clone(), value.clone());
     }
@@ -314,6 +321,56 @@ fn summarize_error(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn sample_request(stream: bool, extra: serde_json::Map<String, Value>) -> ChatRequest {
+        ChatRequest {
+            model: "m".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "hi".to_string(),
+                images: Vec::new(),
+                cache_control: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }],
+            stream,
+            max_tokens: None,
+            temperature: None,
+            stop: None,
+            top_p: None,
+            top_k: None,
+            extra,
+            tools: Vec::new(),
+            tool_choice: None,
+        }
+    }
+
+    #[test]
+    fn stream_body_asks_upstream_for_usage() {
+        let request = sample_request(true, serde_json::Map::new());
+        let body = build_body(&request, true);
+        assert_eq!(body["stream_options"]["include_usage"], json!(true));
+    }
+
+    #[test]
+    fn non_stream_body_has_no_stream_options() {
+        let request = sample_request(false, serde_json::Map::new());
+        let body = build_body(&request, false);
+        assert!(body.get("stream_options").is_none());
+    }
+
+    #[test]
+    fn client_stream_options_wins_over_include_usage() {
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            "stream_options".to_string(),
+            json!({"include_usage": false}),
+        );
+        let request = sample_request(true, extra);
+        let body = build_body(&request, true);
+        assert_eq!(body["stream_options"]["include_usage"], json!(false));
+    }
     use crate::providers::ChatMessage;
     use futures_util::StreamExt;
 
@@ -424,8 +481,9 @@ mod tests {
         };
 
         let body = build_body(&request, true);
-        // max_tokens and temperature are omitted when the client sent none.
-        let mut expected: Vec<&str> = vec!["model", "messages", "stream"];
+        // max_tokens and temperature are omitted when the client sent none;
+        // streaming bodies ask the upstream for usage via stream_options.
+        let mut expected: Vec<&str> = vec!["model", "messages", "stream", "stream_options"];
         expected.sort_unstable();
         let mut keys: Vec<String> = body.as_object().unwrap().keys().cloned().collect();
         keys.sort();
