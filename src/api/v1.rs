@@ -62,13 +62,19 @@ fn random_request_id(prefix: &str) -> String {
 /// in a client's /v1/chat/completions body is provider-specific (e.g.
 /// NVIDIA's `chat_template_kwargs`) and is forwarded to openai_compat
 /// upstreams verbatim.
-const MANAGED_REQUEST_FIELDS: [&str; 6] = [
+const MANAGED_REQUEST_FIELDS: [&str; 12] = [
     "model",
     "messages",
     "stream",
     "max_tokens",
+    "max_completion_tokens",
     "temperature",
     "extra",
+    "tools",
+    "tool_choice",
+    "stop",
+    "top_p",
+    "top_k",
 ];
 
 fn extra_fields(body: &Value) -> serde_json::Map<String, Value> {
@@ -93,13 +99,35 @@ fn normalize_openai_messages(body: &mut Value) -> Result<(), ApiError> {
         return Ok(());
     };
     for message in messages {
+        // Flatten OpenAI-shaped tool_calls into the canonical ToolCall layout
+        // ({id, name, arguments}) so ChatMessage deserializes them; build_body
+        // restores the OpenAI nesting for upstreams.
+        if let Some(calls) = message.get_mut("tool_calls").and_then(|c| c.as_array_mut()) {
+            for call in calls {
+                let id = call["id"].as_str().unwrap_or_default().to_string();
+                let name = call["function"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let arguments = call["function"]["arguments"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                *call = json!({"id": id, "name": name, "arguments": arguments});
+            }
+        }
         let parts = match message.get_mut("content").map(|c| c.take()) {
             Some(Value::Array(parts)) => parts,
+            // Assistant tool-call turns carry `content: null` on the wire;
+            // the canonical shape wants an empty string.
+            Some(Value::Null) | None => {
+                message["content"] = json!("");
+                continue;
+            }
             Some(other) => {
                 message["content"] = other;
                 continue;
             }
-            None => continue,
         };
         let mut text = Vec::new();
         let mut images = Vec::new();
@@ -454,6 +482,16 @@ fn exhausted_error(last_failure: &Option<String>) -> ApiError {
     ApiError::unavailable(format!("all targets and keys failed{detail}"))
 }
 
+/// Maps OpenAI's newer `max_completion_tokens` onto the canonical
+/// `max_tokens` when the client sent only the former.
+fn map_max_completion_tokens(body: &mut Value) {
+    if body.get("max_tokens").is_none() {
+        if let Some(completion) = body.get("max_completion_tokens").cloned() {
+            body["max_tokens"] = completion;
+        }
+    }
+}
+
 /// POST /v1/chat/completions (OpenAI format, stream and non-stream).
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
@@ -466,6 +504,8 @@ pub async fn chat_completions(
     // (from_value consumes it; cloning it would deep-copy the whole payload).
     let extra = extra_fields(&body);
     let mut body = body;
+    // OpenAI's newer max_completion_tokens maps onto the canonical max_tokens.
+    map_max_completion_tokens(&mut body);
     normalize_openai_messages(&mut body)?;
     let mut request: ChatRequest = serde_json::from_value(body)
         .map_err(|e| ApiError::bad_request(format!("invalid request body: {e}")))?;
@@ -537,16 +577,32 @@ pub async fn chat_completions(
             .await;
             log_served(&route.name, &served, &response.usage, latency_ms, cost);
 
+            let mut message = json!({"role": "assistant", "content": response.content});
+            if !response.tool_calls.is_empty() {
+                message["tool_calls"] = json!(response
+                    .tool_calls
+                    .iter()
+                    .map(|call| json!({
+                        "id": call.id,
+                        "type": "function",
+                        "function": {"name": call.name, "arguments": call.arguments}
+                    }))
+                    .collect::<Vec<_>>());
+            }
+            let mut choice = json!({
+                "index": 0,
+                "message": message,
+                "finish_reason": response.finish_reason,
+            });
+            if let Some(logprobs) = &response.logprobs {
+                choice["logprobs"] = logprobs.clone();
+            }
             let mut response = Json(json!({
                 "id": random_request_id("chatcmpl"),
                 "object": "chat.completion",
                 "created": auth::unix_now(),
                 "model": request.model,
-                "choices": [{
-                    "index": 0,
-                    "message": {"role": "assistant", "content": response.content},
-                    "finish_reason": response.finish_reason,
-                }],
+                "choices": [choice],
                 "usage": {
                     "prompt_tokens": response.usage.prompt_tokens,
                     "completion_tokens": response.usage.completion_tokens,
@@ -730,7 +786,42 @@ fn render_openai_stream(
                 Ok(CanonicalEvent::Reasoning { content }) => {
                     yield Ok(Event::default().data(chunk(json!({"reasoning_content": content}), Value::Null)));
                 }
-                Ok(CanonicalEvent::Finish { finish_reason, usage }) => {
+                Ok(CanonicalEvent::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    arguments,
+                }) => {
+                    let mut call = json!({"index": index, "type": "function"});
+                    if let Some(id) = id {
+                        call["id"] = json!(id);
+                    }
+                    if name.is_some() || !arguments.is_empty() {
+                        let mut function = json!({});
+                        if let Some(name) = name {
+                            function["name"] = json!(name);
+                        }
+                        if !arguments.is_empty() {
+                            function["arguments"] = json!(arguments);
+                        }
+                        call["function"] = function;
+                    }
+                    yield Ok(Event::default().data(chunk(
+                        json!({"tool_calls": [call]}),
+                        Value::Null,
+                    )));
+                }
+                Ok(CanonicalEvent::Finish {
+                    finish_reason,
+                    usage,
+                    logprobs,
+                }) => {
+                    if let Some(logprobs) = logprobs {
+                        yield Ok(Event::default().data(chunk(
+                            json!({"logprobs": logprobs}),
+                            Value::Null,
+                        )));
+                    }
                     let mut final_chunk = chunk(json!({}), json!(finish_reason));
                     if let Some(usage) = usage {
                         let mut value = serde_json::from_str::<Value>(&final_chunk).expect("valid chunk json");
@@ -783,6 +874,9 @@ fn render_anthropic_stream(
         let mut next_index: u64 = 0;
         let mut thinking_index: Option<u64> = None;
         let mut text_index: Option<u64> = None;
+        let mut saw_tool_calls = false;
+        // (tool_index, block_index, id, name, buffered argument fragments)
+        let mut tool_blocks: Vec<(usize, Option<u64>, String, String, String)> = Vec::new();
 
         let mut input_tokens: u64 = 0;
         let mut cache_read_tokens: u64 = 0;
@@ -825,8 +919,71 @@ fn render_anthropic_stream(
                         "delta": {"type": "text_delta", "text": content}
                     }));
                 }
-                Ok(CanonicalEvent::Finish { finish_reason, usage }) => {
-                    stop_reason = anthropic::map_stop_reason(&finish_reason);
+                Ok(CanonicalEvent::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    arguments,
+                }) => {
+                    // A tool_use block opens once the call's id and name are
+                    // both known (they may span fragments); argument fragments
+                    // before that are buffered, after that streamed through.
+                    let entry = match tool_blocks
+                        .iter_mut()
+                        .find(|(tool, ..)| *tool == index)
+                    {
+                        Some(entry) => entry,
+                        None => {
+                            tool_blocks.push((index, None, String::new(), String::new(), String::new()));
+                            tool_blocks.last_mut().unwrap()
+                        }
+                    };
+                    if let Some(id) = id {
+                        entry.2 = id;
+                    }
+                    if let Some(name) = name {
+                        entry.3.push_str(&name);
+                    }
+                    if entry.1.is_none() && !entry.2.is_empty() && !entry.3.is_empty() {
+                        for open in [text_index, thinking_index].into_iter().flatten() {
+                            yield event("content_block_stop", json!({
+                                "type": "content_block_stop", "index": open
+                            }));
+                        }
+                        text_index = None;
+                        thinking_index = None;
+                        yield event("content_block_start", json!({
+                            "type": "content_block_start", "index": next_index,
+                            "content_block": {"type": "tool_use", "id": entry.2, "name": entry.3, "input": {}}
+                        }));
+                        entry.1 = Some(next_index);
+                        next_index += 1;
+                        saw_tool_calls = true;
+                    }
+                    if let Some(block) = entry.1 {
+                        let mut partial = std::mem::take(&mut entry.4);
+                        partial.push_str(&arguments);
+                        if !partial.is_empty() {
+                            yield event("content_block_delta", json!({
+                                "type": "content_block_delta", "index": block,
+                                "delta": {"type": "input_json_delta", "partial_json": partial}
+                            }));
+                        }
+                    } else if !arguments.is_empty() {
+                        entry.4.push_str(&arguments);
+                    }
+                }
+                Ok(CanonicalEvent::Finish {
+                    finish_reason,
+                    usage,
+                    // The Anthropic wire format has no logprobs; dropped here.
+                    logprobs: _,
+                }) => {
+                    stop_reason = if saw_tool_calls {
+                        "tool_use"
+                    } else {
+                        anthropic::map_stop_reason(&finish_reason)
+                    };
                     if let Some(usage) = usage {
                         input_tokens = usage.prompt_tokens.saturating_sub(usage.cache_read_tokens);
                         cache_read_tokens = usage.cache_read_tokens;
@@ -850,6 +1007,13 @@ fn render_anthropic_stream(
                 yield event("content_block_stop", json!({
                     "type": "content_block_stop", "index": index
                 }));
+            }
+            for (_, block, ..) in tool_blocks.iter() {
+                if let Some(block) = block {
+                    yield event("content_block_stop", json!({
+                        "type": "content_block_stop", "index": block
+                    }));
+                }
             }
             yield event("message_delta", json!({
                 "type": "message_delta",
@@ -888,9 +1052,11 @@ mod extra_field_tests {
         });
 
         let extra = extra_fields(&body);
-        assert_eq!(extra.len(), 2);
+        // top_p is a managed canonical field now, so only the provider-specific
+        // key lands in extra.
+        assert_eq!(extra.len(), 1);
         assert_eq!(extra["chat_template_kwargs"]["enable_thinking"], true);
-        assert_eq!(extra["top_p"], 0.95);
+        assert!(extra.get("top_p").is_none());
         assert!(extra.get("model").is_none());
         assert!(extra.get("messages").is_none());
         assert!(extra.get("max_tokens").is_none());
@@ -900,6 +1066,29 @@ mod extra_field_tests {
     fn extra_fields_is_empty_for_managed_only_body() {
         let body = json!({"model": "x", "messages": [], "stream": true});
         assert!(extra_fields(&body).is_empty());
+    }
+
+    #[test]
+    fn maps_max_completion_tokens_onto_max_tokens() {
+        let mut body = json!({
+            "model": "m",
+            "messages": [],
+            "max_completion_tokens": 2048,
+            "top_p": 0.9,
+            "stop": ["SELESAI"],
+            "top_k": 40
+        });
+        // All four are managed now: none of them may leak into extra.
+        assert_eq!(extra_fields(&body).len(), 0);
+        map_max_completion_tokens(&mut body);
+        assert_eq!(body["max_tokens"], 2048);
+        // The leftover key is inert: it is excluded from extra by the managed
+        // field list and never emitted by build_body.
+
+        // An explicit max_tokens wins and max_completion_tokens is ignored.
+        let mut body = json!({"max_tokens": 128, "max_completion_tokens": 4096});
+        map_max_completion_tokens(&mut body);
+        assert_eq!(body["max_tokens"], 128);
     }
 
     #[test]
@@ -1058,6 +1247,7 @@ mod stream_render_tests {
                     completion_tokens: 3,
                     cache_read_tokens: 0,
                 }),
+                logprobs: None,
             }),
         ];
         Box::pin(futures_util::stream::iter(events))
@@ -1168,5 +1358,118 @@ mod stream_render_tests {
             })
             .collect();
         assert_eq!(stops, vec![0, 1]);
+    }
+
+    fn tool_call_events() -> EventStream {
+        let events: Vec<Result<CanonicalEvent, crate::providers::ProviderError>> = vec![
+            Ok(CanonicalEvent::Delta {
+                content: "menghitung".to_string(),
+            }),
+            Ok(CanonicalEvent::ToolCallDelta {
+                index: 0,
+                id: Some("call_1".to_string()),
+                name: Some("get_weather".to_string()),
+                arguments: String::new(),
+            }),
+            Ok(CanonicalEvent::ToolCallDelta {
+                index: 0,
+                id: None,
+                name: None,
+                arguments: "{\"city\":".to_string(),
+            }),
+            Ok(CanonicalEvent::ToolCallDelta {
+                index: 0,
+                id: None,
+                name: None,
+                arguments: "\"Jayapura\"}".to_string(),
+            }),
+            Ok(CanonicalEvent::Finish {
+                finish_reason: "tool_calls".to_string(),
+                usage: Some(Usage {
+                    prompt_tokens: 5,
+                    completion_tokens: 3,
+                    cache_read_tokens: 0,
+                }),
+                logprobs: None,
+            }),
+        ];
+        Box::pin(futures_util::stream::iter(events))
+    }
+
+    #[tokio::test]
+    async fn anthropic_stream_renders_tool_use_blocks() {
+        let lines = sse_lines(tool_call_events(), true).await;
+
+        let starts: Vec<Value> = lines
+            .iter()
+            .filter_map(|(name, data)| {
+                if name == "content_block_start" {
+                    Some(data["content_block"].clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(starts[0]["type"], "text");
+        assert_eq!(starts[1]["type"], "tool_use");
+        assert_eq!(starts[1]["id"], "call_1");
+        assert_eq!(starts[1]["name"], "get_weather");
+
+        let json_deltas: Vec<&Value> = lines
+            .iter()
+            .filter_map(|(_, data)| {
+                if data["delta"]["type"] == "input_json_delta" {
+                    Some(&data["delta"])
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(json_deltas.len(), 2);
+        // Argument fragments stream through incrementally.
+        assert_eq!(json_deltas[0]["partial_json"], "{\"city\":");
+        assert_eq!(json_deltas[1]["partial_json"], "\"Jayapura\"}");
+
+        // The text block closes before the tool_use block opens.
+        let stops: Vec<u64> = lines
+            .iter()
+            .filter_map(|(_, data)| {
+                if data["type"] == "content_block_stop" {
+                    Some(data["index"].as_u64().unwrap())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(stops, vec![0, 1]);
+
+        let stop_reason = lines
+            .iter()
+            .find_map(|(name, data)| {
+                if name == "message_delta" {
+                    Some(data["delta"]["stop_reason"].clone())
+                } else {
+                    None
+                }
+            })
+            .expect("message_delta present");
+        assert_eq!(stop_reason, "tool_use");
+    }
+
+    #[tokio::test]
+    async fn openai_stream_renders_tool_call_deltas() {
+        let lines = sse_lines(tool_call_events(), false).await;
+        let tool_deltas: Vec<&Value> = lines
+            .iter()
+            .filter_map(|(_, data)| data["choices"][0]["delta"]["tool_calls"].as_array())
+            .flat_map(|calls| calls.iter())
+            .collect();
+        assert_eq!(tool_deltas.len(), 3);
+        // First fragment carries id and name; the rest stream arguments.
+        assert_eq!(tool_deltas[0]["index"], 0);
+        assert_eq!(tool_deltas[0]["id"], "call_1");
+        assert_eq!(tool_deltas[0]["function"]["name"], "get_weather");
+        assert_eq!(tool_deltas[1]["function"]["arguments"], "{\"city\":");
+        assert_eq!(tool_deltas[2]["function"]["arguments"], "\"Jayapura\"}");
     }
 }

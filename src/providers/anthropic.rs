@@ -141,6 +141,21 @@ pub fn build_body(request: &ChatRequest, stream: bool) -> Value {
     if let Some(temperature) = request.temperature {
         body["temperature"] = json!(temperature);
     }
+    if let Some(stop) = &request.stop {
+        // Canonical stop is an array (from Anthropic stop_sequences or an
+        // OpenAI stop value normalized by the client endpoint).
+        body["stop_sequences"] = match stop {
+            Value::Array(seq) => json!(seq),
+            Value::String(s) => json!([s]),
+            other => json!([other]),
+        };
+    }
+    if let Some(top_p) = request.top_p {
+        body["top_p"] = json!(top_p);
+    }
+    if let Some(top_k) = request.top_k {
+        body["top_k"] = json!(top_k);
+    }
     body
 }
 
@@ -166,6 +181,8 @@ pub fn parse_response(text: &str) -> Result<ChatResponse, ProviderError> {
     let finish_reason = map_stop_reason(value["stop_reason"].as_str().unwrap_or("end_turn"));
     Ok(ChatResponse {
         content,
+        tool_calls: Vec::new(),
+        logprobs: None,
         finish_reason: finish_reason.to_string(),
         usage: parse_usage(&value["usage"]),
     })
@@ -240,7 +257,8 @@ fn event_stream(
                                 completion_tokens,
                                 cache_read_tokens,
                             }),
-                        });
+                         logprobs: None,
+                    });
                         break;
                     }
                     Some("error") => {
@@ -269,6 +287,7 @@ fn event_stream(
                             completion_tokens,
                             cache_read_tokens,
                         }),
+                     logprobs: None,
                     });
                     break;
                 }
@@ -296,6 +315,34 @@ fn summarize_error(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn build_body_forwards_stop_top_p_top_k() {
+        let request = ChatRequest {
+            model: "m".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "hi".to_string(),
+                images: Vec::new(),
+                cache_control: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }],
+            stream: false,
+            max_tokens: Some(64),
+            temperature: None,
+            extra: serde_json::Map::new(),
+            tools: Vec::new(),
+            tool_choice: None,
+            stop: Some(serde_json::json!(["SELESAI"])),
+            top_p: Some(0.9),
+            top_k: Some(40),
+        };
+        let body = build_body(&request, false);
+        assert_eq!(body["stop_sequences"], serde_json::json!(["SELESAI"]));
+        assert_eq!(body["top_p"], 0.9);
+        assert_eq!(body["top_k"], 40);
+    }
+
     use super::*;
     use crate::providers::ChatMessage;
 
@@ -308,18 +355,27 @@ mod tests {
                     content: "be nice".to_string(),
                     images: Vec::new(),
                     cache_control: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
                 },
                 ChatMessage {
                     role: "user".to_string(),
                     content: "hello".to_string(),
                     images: Vec::new(),
                     cache_control: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
                 },
             ],
             stream: false,
             max_tokens: None,
             temperature: Some(0.5),
+            stop: None,
+            top_p: None,
+            top_k: None,
             extra: serde_json::Map::new(),
+            tools: Vec::new(),
+            tool_choice: None,
         }
     }
 
@@ -416,11 +472,18 @@ mod tests {
                     },
                 ],
                 cache_control: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
             }],
             stream: false,
             max_tokens: Some(64),
             temperature: None,
+            stop: None,
+            top_p: None,
+            top_k: None,
             extra: serde_json::Map::new(),
+            tools: Vec::new(),
+            tool_choice: None,
         };
 
         let body = build_body(&request, false);
@@ -442,11 +505,18 @@ mod tests {
                 content: "hi".to_string(),
                 images: Vec::new(),
                 cache_control: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
             }],
             stream: false,
             max_tokens: Some(64),
             temperature: None,
+            stop: None,
+            top_p: None,
+            top_k: None,
             extra: serde_json::Map::new(),
+            tools: Vec::new(),
+            tool_choice: None,
         };
         let body = build_body(&request, false);
         assert_eq!(body["messages"][0]["content"], "hi");
@@ -491,6 +561,7 @@ mod tests {
             CanonicalEvent::Finish {
                 finish_reason,
                 usage,
+                ..
             } => {
                 assert_eq!(finish_reason, "stop");
                 let usage = usage.as_ref().unwrap();

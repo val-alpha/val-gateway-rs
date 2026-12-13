@@ -121,6 +121,19 @@ pub fn build_body(request: &ChatRequest) -> Value {
     if let Some(temperature) = request.temperature {
         generation_config["temperature"] = json!(temperature);
     }
+    if let Some(top_p) = request.top_p {
+        generation_config["topP"] = json!(top_p);
+    }
+    if let Some(top_k) = request.top_k {
+        generation_config["topK"] = json!(top_k);
+    }
+    if let Some(stop) = &request.stop {
+        generation_config["stopSequences"] = match stop {
+            Value::Array(seq) => json!(seq),
+            Value::String(s) => json!([s]),
+            other => json!([other]),
+        };
+    }
     if generation_config
         .as_object()
         .map(|o| !o.is_empty())
@@ -157,6 +170,8 @@ pub fn parse_response(text: &str) -> Result<ChatResponse, ProviderError> {
     );
     Ok(ChatResponse {
         content,
+        tool_calls: Vec::new(),
+        logprobs: None,
         finish_reason: finish_reason.to_string(),
         usage: parse_usage(&value["usageMetadata"]),
     })
@@ -229,6 +244,7 @@ fn event_stream(
                             completion_tokens,
                             cache_read_tokens,
                         }),
+                     logprobs: None,
                     });
                     break;
                 }
@@ -256,6 +272,37 @@ fn summarize_error(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn build_body_forwards_top_p_top_k_stop() {
+        let request = ChatRequest {
+            model: "m".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "hi".to_string(),
+                images: Vec::new(),
+                cache_control: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }],
+            stream: false,
+            max_tokens: Some(64),
+            temperature: None,
+            extra: serde_json::Map::new(),
+            tools: Vec::new(),
+            tool_choice: None,
+            stop: Some(serde_json::json!(["SELESAI"])),
+            top_p: Some(0.9),
+            top_k: Some(40),
+        };
+        let body = build_body(&request);
+        assert_eq!(body["generationConfig"]["topP"], 0.9);
+        assert_eq!(body["generationConfig"]["topK"], 40);
+        assert_eq!(
+            body["generationConfig"]["stopSequences"],
+            serde_json::json!(["SELESAI"])
+        );
+    }
+
     use super::*;
     use crate::providers::ChatMessage;
 
@@ -268,30 +315,43 @@ mod tests {
                     content: "be terse".to_string(),
                     images: Vec::new(),
                     cache_control: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
                 },
                 ChatMessage {
                     role: "user".to_string(),
                     content: "hello".to_string(),
                     images: Vec::new(),
                     cache_control: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
                 },
                 ChatMessage {
                     role: "assistant".to_string(),
                     content: "hi".to_string(),
                     images: Vec::new(),
                     cache_control: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
                 },
                 ChatMessage {
                     role: "user".to_string(),
                     content: "bye".to_string(),
                     images: Vec::new(),
                     cache_control: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
                 },
             ],
             stream: false,
             max_tokens: Some(256),
             temperature: Some(0.2),
+            stop: None,
+            top_p: None,
+            top_k: None,
             extra: serde_json::Map::new(),
+            tools: Vec::new(),
+            tool_choice: None,
         }
     }
 
@@ -404,6 +464,7 @@ mod tests {
             CanonicalEvent::Finish {
                 finish_reason,
                 usage,
+                ..
             } => {
                 assert_eq!(finish_reason, "stop");
                 let usage = usage.as_ref().unwrap();

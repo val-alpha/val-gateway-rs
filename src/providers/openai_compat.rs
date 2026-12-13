@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::pin::Pin;
 
 use super::sse::SseDecoder;
-use super::{CanonicalEvent, ChatRequest, ChatResponse, ProviderError, Usage};
+use super::{CanonicalEvent, ChatRequest, ChatResponse, ProviderError, ToolCall, Usage};
 
 /// Calls an OpenAI-compatible upstream (`POST {base_url}/chat/completions`, non-streaming).
 pub async fn chat(
@@ -60,17 +60,54 @@ pub fn build_body(request: &ChatRequest, stream: bool) -> Value {
                 }
                 json!(parts)
             };
-            json!({"role": m.role, "content": content})
+            let mut message = json!({"role": m.role, "content": content});
+            let object = message.as_object_mut().expect("message is a json object");
+            if !m.tool_calls.is_empty() {
+                object.insert(
+                    "tool_calls".to_string(),
+                    json!(m
+                        .tool_calls
+                        .iter()
+                        .map(|call| json!({
+                            "id": call.id,
+                            "type": "function",
+                            "function": {"name": call.name, "arguments": call.arguments}
+                        }))
+                        .collect::<Vec<_>>()),
+                );
+            }
+            if let Some(id) = &m.tool_call_id {
+                object.insert("tool_call_id".to_string(), json!(id));
+            }
+            message
         })
         .collect();
     let mut body = json!({
         "model": request.model,
         "messages": messages,
-        "max_tokens": request.max_tokens,
-        "temperature": request.temperature,
         "stream": stream,
     });
     let object = body.as_object_mut().expect("body is a json object");
+    // Optional sampling fields are sent only when the client provided them;
+    // explicit nulls confuse some OpenAI-compatible upstreams.
+    if let Some(max_tokens) = request.max_tokens {
+        object.insert("max_tokens".to_string(), json!(max_tokens));
+    }
+    if let Some(temperature) = request.temperature {
+        object.insert("temperature".to_string(), json!(temperature));
+    }
+    if let Some(stop) = &request.stop {
+        object.insert("stop".to_string(), stop.clone());
+    }
+    if let Some(top_p) = request.top_p {
+        object.insert("top_p".to_string(), json!(top_p));
+    }
+    if !request.tools.is_empty() {
+        object.insert("tools".to_string(), json!(request.tools));
+    }
+    if let Some(choice) = &request.tool_choice {
+        object.insert("tool_choice".to_string(), choice.clone());
+    }
     for (key, value) in &request.extra {
         object.insert(key.clone(), value.clone());
     }
@@ -97,8 +134,32 @@ pub fn parse_response(text: &str) -> Result<ChatResponse, ProviderError> {
             .unwrap_or(0),
     };
 
+    let tool_calls: Vec<ToolCall> = value["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .map(|calls| {
+            calls
+                .iter()
+                .map(|call| ToolCall {
+                    id: call["id"].as_str().unwrap_or_default().to_string(),
+                    name: call["function"]["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    arguments: call["function"]["arguments"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     Ok(ChatResponse {
         content,
+        tool_calls,
+        logprobs: value["choices"][0]["logprobs"]
+            .as_object()
+            .map(|_| value["choices"][0]["logprobs"].clone()),
         finish_reason,
         usage,
     })
@@ -144,6 +205,9 @@ fn event_stream(
     let mut decoder = SseDecoder::new();
     let mut finish_reason: Option<String> = None;
     let mut usage: Option<Usage> = None;
+    // Last non-null choice logprobs object, for clients that requested
+    // `logprobs`; attached to Finish and passed through verbatim.
+    let mut logprobs: Option<Value> = None;
 
     async_stream::stream! {
         loop {
@@ -152,6 +216,7 @@ fn event_stream(
                     yield Ok(CanonicalEvent::Finish {
                         finish_reason: finish_reason.take().unwrap_or_else(|| "stop".to_string()),
                         usage: usage.take(),
+                        logprobs: logprobs.take(),
                     });
                     break;
                 }
@@ -169,8 +234,28 @@ fn event_stream(
                                 yield Ok(CanonicalEvent::Reasoning { content: reasoning.to_string() });
                             }
                         }
+                        if let Some(deltas) =
+                            value["choices"][0]["delta"]["tool_calls"].as_array()
+                        {
+                            for delta in deltas {
+                                yield Ok(CanonicalEvent::ToolCallDelta {
+                                    index: delta["index"].as_u64().unwrap_or(0) as usize,
+                                    id: delta["id"].as_str().map(|s| s.to_string()),
+                                    name: delta["function"]["name"]
+                                        .as_str()
+                                        .map(|s| s.to_string()),
+                                    arguments: delta["function"]["arguments"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                });
+                            }
+                        }
                         if let Some(reason) = value["choices"][0]["finish_reason"].as_str() {
                             finish_reason.get_or_insert_with(|| reason.to_string());
+                        }
+                        if value["choices"][0]["logprobs"].is_object() {
+                            logprobs = Some(value["choices"][0]["logprobs"].clone());
                         }
                         if value["usage"].is_object() {
                             usage = Some(Usage {
@@ -200,6 +285,7 @@ fn event_stream(
                     yield Ok(CanonicalEvent::Finish {
                         finish_reason: finish_reason.take().unwrap_or_else(|| "stop".to_string()),
                         usage: usage.take(),
+                        logprobs: logprobs.take(),
                     });
                     break;
                 }
@@ -286,11 +372,18 @@ mod tests {
                 content: "hi".to_string(),
                 images: Vec::new(),
                 cache_control: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
             }],
             stream: false,
             max_tokens: Some(64),
             temperature: Some(1.0),
+            stop: None,
+            top_p: None,
+            top_k: None,
             extra: serde_json::Map::new(),
+            tools: Vec::new(),
+            tool_choice: None,
         };
         request.extra.insert(
             "chat_template_kwargs".to_string(),
@@ -316,16 +409,23 @@ mod tests {
                 content: "hi".to_string(),
                 images: Vec::new(),
                 cache_control: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
             }],
             stream: false,
             max_tokens: None,
             temperature: None,
+            stop: None,
+            top_p: None,
+            top_k: None,
             extra: serde_json::Map::new(),
+            tools: Vec::new(),
+            tool_choice: None,
         };
 
         let body = build_body(&request, true);
-        let mut expected: Vec<&str> =
-            vec!["model", "messages", "max_tokens", "temperature", "stream"];
+        // max_tokens and temperature are omitted when the client sent none.
+        let mut expected: Vec<&str> = vec!["model", "messages", "stream"];
         expected.sort_unstable();
         let mut keys: Vec<String> = body.as_object().unwrap().keys().cloned().collect();
         keys.sort();
@@ -352,11 +452,18 @@ mod tests {
                     },
                 ],
                 cache_control: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
             }],
             stream: false,
             max_tokens: None,
             temperature: None,
+            stop: None,
+            top_p: None,
+            top_k: None,
             extra: serde_json::Map::new(),
+            tools: Vec::new(),
+            tool_choice: None,
         };
 
         let body = build_body(&request, false);
@@ -428,6 +535,7 @@ mod tests {
             CanonicalEvent::Finish {
                 finish_reason,
                 usage,
+                ..
             } => {
                 assert_eq!(finish_reason, "stop");
                 let usage = usage.as_ref().unwrap();
@@ -466,5 +574,198 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, CanonicalEvent::Delta { content } if content == "answer")));
+    }
+
+    #[test]
+    fn build_body_forwards_tools_and_tool_history() {
+        let request = ChatRequest {
+            model: "m".to_string(),
+            messages: vec![
+                ChatMessage {
+                    role: "user".to_string(),
+                    content: "cuaca?".to_string(),
+                    images: Vec::new(),
+                    cache_control: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+                ChatMessage {
+                    role: "assistant".to_string(),
+                    content: String::new(),
+                    images: Vec::new(),
+                    cache_control: None,
+                    tool_calls: vec![ToolCall {
+                        id: "call_1".to_string(),
+                        name: "get_weather".to_string(),
+                        arguments: "{\"city\":\"Jayapura\"}".to_string(),
+                    }],
+                    tool_call_id: None,
+                },
+                ChatMessage {
+                    role: "tool".to_string(),
+                    content: "28 celcius".to_string(),
+                    images: Vec::new(),
+                    cache_control: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some("call_1".to_string()),
+                },
+            ],
+            stream: false,
+            max_tokens: Some(64),
+            temperature: None,
+            stop: None,
+            top_p: None,
+            top_k: None,
+            extra: serde_json::Map::new(),
+            tools: vec![json!({
+                "type": "function",
+                "function": {"name": "get_weather", "parameters": {"type": "object"}}
+            })],
+            tool_choice: Some(json!("auto")),
+        };
+        let body = build_body(&request, false);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(
+            body["messages"][1]["tool_calls"][0]["function"]["name"],
+            "get_weather"
+        );
+        assert_eq!(body["messages"][2]["role"], "tool");
+        assert_eq!(body["messages"][2]["tool_call_id"], "call_1");
+    }
+
+    #[test]
+    fn parses_tool_calls_in_response() {
+        let text = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_7",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": "{\"city\":\"Jayapura\"}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        })
+        .to_string();
+        let response = parse_response(&text).unwrap();
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(response.tool_calls[0].id, "call_7");
+        assert_eq!(response.tool_calls[0].name, "get_weather");
+        assert_eq!(response.finish_reason, "tool_calls");
+    }
+
+    #[test]
+    fn build_body_forwards_stop_and_top_p_omits_top_k() {
+        let request = ChatRequest {
+            model: "m".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "hi".to_string(),
+                images: Vec::new(),
+                cache_control: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }],
+            stream: false,
+            max_tokens: Some(64),
+            temperature: Some(0.7),
+            extra: serde_json::Map::new(),
+            tools: Vec::new(),
+            tool_choice: None,
+            stop: Some(json!(["SELESAI", "STOP"])),
+            top_p: Some(0.9),
+            top_k: Some(40),
+        };
+        let body = build_body(&request, false);
+        assert_eq!(body["stop"], json!(["SELESAI", "STOP"]));
+        assert_eq!(body["top_p"], 0.9);
+        assert_eq!(body["max_tokens"], 64);
+        let temperature = body["temperature"].as_f64().unwrap();
+        assert!((temperature - 0.7).abs() < 1e-6);
+        // top_k has no OpenAI wire equivalent; the adapter omits it.
+        assert!(body.get("top_k").is_none());
+    }
+
+    #[test]
+    fn parses_logprobs_from_response() {
+        let text = json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "halo"},
+                "logprobs": {
+                    "content": [
+                        {"token": "halo", "logprob": -0.08, "top_logprobs": []}
+                    ]
+                },
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string();
+        let response = parse_response(&text).unwrap();
+        let logprobs = response.logprobs.expect("logprobs present");
+        assert_eq!(logprobs["content"][0]["token"], "halo");
+        assert_eq!(logprobs["content"][0]["logprob"], -0.08);
+
+        // No logprobs in the response -> None.
+        let plain = json!({
+            "choices": [{"message": {"role": "assistant", "content": "halo"}, "finish_reason": "stop"}]
+        })
+        .to_string();
+        assert!(parse_response(&plain).unwrap().logprobs.is_none());
+    }
+
+    #[tokio::test]
+    async fn streaming_finish_carries_last_logprobs() {
+        let events = collect_events(&[
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"ha\"},\"logprobs\":{\"content\":[{\"token\":\"ha\",\"logprob\":-0.1}]}}]}\n\n",
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"lo\"},\"logprobs\":{\"content\":[{\"token\":\"lo\",\"logprob\":-0.2}]}}]}\n\n",
+            b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            b"data: [DONE]\n\n",
+        ])
+        .await;
+        match events.last().expect("finish event") {
+            CanonicalEvent::Finish { logprobs, .. } => {
+                let logprobs = logprobs.as_ref().expect("logprobs attached");
+                // The last chunk's logprobs win.
+                assert_eq!(logprobs["content"][0]["token"], "lo");
+            }
+            other => panic!("expected Finish, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_tool_call_deltas_pass_through_incrementally() {
+        let events = collect_events(&[
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_w\"}}]}}]}\n\n",
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"city\\\":\"}}]}}]}\n\n",
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Jayapura\\\"}\"}}]}}]}\n\n",
+            b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            b"data: [DONE]\n\n",
+        ])
+        .await;
+        let fragments: Vec<&CanonicalEvent> = events
+            .iter()
+            .filter(|e| matches!(e, CanonicalEvent::ToolCallDelta { .. }))
+            .collect();
+        assert_eq!(fragments.len(), 3);
+        assert!(matches!(
+            fragments[0],
+            CanonicalEvent::ToolCallDelta { index: 0, id: Some(ref id), name: Some(ref name), .. }
+                if id == "call_1" && name == "get_w"
+        ));
+        // Fragments land before Finish.
+        let first_fragment = events
+            .iter()
+            .position(|e| matches!(e, CanonicalEvent::ToolCallDelta { .. }))
+            .unwrap();
+        let finish_pos = events
+            .iter()
+            .position(|e| matches!(e, CanonicalEvent::Finish { .. }))
+            .unwrap();
+        assert!(first_fragment < finish_pos);
     }
 }

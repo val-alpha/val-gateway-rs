@@ -119,6 +119,8 @@ impl ResolvedRoute {
                 content: combined,
                 images: Vec::new(),
                 cache_control: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
             },
         );
     }
@@ -229,12 +231,19 @@ mod tests {
                     content: content.to_string(),
                     images: Vec::new(),
                     cache_control: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
                 })
                 .collect(),
             stream: false,
             max_tokens: None,
             temperature: None,
+            stop: None,
+            top_p: None,
+            top_k: None,
             extra: serde_json::Map::new(),
+            tools: Vec::new(),
+            tool_choice: None,
         }
     }
 

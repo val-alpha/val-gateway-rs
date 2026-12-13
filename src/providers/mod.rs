@@ -3,9 +3,11 @@ pub mod gemini;
 pub mod openai_compat;
 pub mod sse;
 
+use futures_util::stream::unfold;
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::pin::Pin;
 
 /// One image attached to a message. Inline base64 payloads carry `media_type`
@@ -54,6 +56,16 @@ impl ImagePart {
     }
 }
 
+/// One tool invocation requested by the model. `arguments` is a JSON object
+/// serialized as a string (the OpenAI wire shape).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub arguments: String,
+}
+
 /// Canonical chat message, normalized from either the OpenAI or Anthropic API shape.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -67,6 +79,14 @@ pub struct ChatMessage {
     /// adapters that support it (D5). Serialized only when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<Value>,
+    /// Tool invocations requested by the assistant in this turn (history
+    /// replay). Empty except for assistant messages that called tools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    /// Tool result linkage: the `tool_call_id` this message answers
+    /// (OpenAI role "tool" / Anthropic tool_result blocks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 /// Canonical chat request used internally by the router and adapters.
@@ -85,6 +105,26 @@ pub struct ChatRequest {
     /// upstream payload shapes differ.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, Value>,
+    /// Tool definitions in OpenAI wire format
+    /// (`[{"type":"function","function":{...}}]`). Both client formats are
+    /// normalized into this shape before dispatch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<Value>,
+    /// Tool choice policy (OpenAI wire format: "auto", "none", "required", or
+    /// a `{"type":"function","function":{"name":...}}` object).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<Value>,
+    /// Stop sequences (OpenAI `stop`; Anthropic `stop_sequences`). Rendered
+    /// per upstream format by each adapter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<Value>,
+    /// Nucleus sampling cutoff shared by all three wire formats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    /// Top-K sampling: Anthropic and Gemini only; openai_compat upstreams
+    /// have no such field, so the adapter omits it there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
 }
 
 impl ChatRequest {
@@ -107,6 +147,14 @@ pub struct Usage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatResponse {
     pub content: String,
+    /// Tool invocations requested by the model, in model order. Empty unless
+    /// the model chose to call tools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    /// OpenAI-format token log probabilities, passed through when the client
+    /// requested `logprobs` and the upstream reports them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<Value>,
     pub finish_reason: String,
     pub usage: Usage,
 }
@@ -123,9 +171,24 @@ pub enum CanonicalEvent {
     Reasoning {
         content: String,
     },
+    /// One incremental tool-call fragment from a streaming upstream (OpenAI
+    /// `delta.tool_calls`). `id` and `name` usually arrive on the first
+    /// fragment of a call; `arguments` carries the JSON fragment to append.
+    /// Renderers open the client-side tool block on the first fragment of
+    /// each `index` and stream argument fragments into it.
+    ToolCallDelta {
+        index: usize,
+        id: Option<String>,
+        name: Option<String>,
+        arguments: String,
+    },
     Finish {
         finish_reason: String,
         usage: Option<Usage>,
+        /// OpenAI-format token log probabilities from the last upstream
+        /// choice, passed through for clients that requested `logprobs`.
+        /// None for upstreams that do not report them (Anthropic, Gemini).
+        logprobs: Option<Value>,
     },
 }
 
@@ -174,6 +237,145 @@ fn sanitize_output(text: &str) -> String {
     out
 }
 
+/// Residue words nemotron's chat template leaves between control tokens when
+/// a native tool call or role switch leaks into plain content. Removed only
+/// when a stripped `<|token|>` is directly followed by one of these words and
+/// another token (e.g. `<|close|>argument<|sep|>`), never in general prose.
+const TEMPLATE_RESIDUE_WORDS: [&str; 6] = [
+    "tool_calls",
+    "argument",
+    "calls",
+    "tools",
+    "message",
+    "call",
+];
+
+/// Streaming-safe filter that drops native tool-call blocks and chat template
+/// control tokens from assistant content. Nemotron-style models sometimes emit
+/// their internal tool-call format (`<|invoke name="...">` ... `</invoke>`) and
+/// template tokens (`<|sep|>`, `<|close|>`, ...) as plain text because the
+/// gateway does not negotiate upstream tool calls; without this filter the raw
+/// syntax reaches the client. Fragments that could still complete into a
+/// pattern (`<`, `<|inv`) are held back until the next delta settles them.
+pub struct ContentFilter {
+    buf: String,
+    in_invoke: bool,
+}
+
+impl Default for ContentFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ContentFilter {
+    pub fn new() -> Self {
+        Self {
+            buf: String::new(),
+            in_invoke: false,
+        }
+    }
+
+    /// Consumes one content delta and returns the text safe to emit now.
+    pub fn feed(&mut self, delta: &str) -> String {
+        self.buf.push_str(delta);
+        self.drain(false)
+    }
+
+    /// Ends the stream: unterminated tool-call blocks and control tokens are
+    /// dropped, everything else is released.
+    pub fn flush(&mut self) -> String {
+        self.drain(true)
+    }
+
+    fn drain(&mut self, eos: bool) -> String {
+        let mut out = String::new();
+        loop {
+            if self.in_invoke {
+                match self.buf.find("</invoke>") {
+                    Some(idx) => {
+                        let end = idx + "</invoke>".len();
+                        self.buf.replace_range(..end, "");
+                        self.in_invoke = false;
+                    }
+                    None => {
+                        if eos {
+                            self.buf.clear();
+                            self.in_invoke = false;
+                        }
+                        return out;
+                    }
+                }
+                continue;
+            }
+            let Some(i) = self.buf.find('<') else {
+                out.push_str(&self.buf);
+                self.buf.clear();
+                return out;
+            };
+            let rest = &self.buf[i..];
+            let undecided = rest == "<"
+                || ("<|invoke".starts_with(rest) && rest != "<|invoke")
+                || (rest.starts_with("<|")
+                    && !rest.starts_with("<|invoke")
+                    && !rest.contains("|>"));
+            if undecided && !eos {
+                out.push_str(&self.buf[..i]);
+                self.buf.drain(..i);
+                return out;
+            }
+            if rest.starts_with("<|invoke") {
+                out.push_str(&self.buf[..i]);
+                self.buf.drain(..i);
+                self.in_invoke = true;
+                continue;
+            }
+            if rest.starts_with("<|") {
+                match rest.find("|>") {
+                    Some(j) => {
+                        let end = i + j + 2;
+                        self.buf.replace_range(i..end, "");
+                        self.drop_residue_word(i);
+                    }
+                    None => self.buf.replace_range(i.., ""),
+                }
+                continue;
+            }
+            // Regular markup: emit the text before the '<' plus the '<'
+            // itself, then keep scanning.
+            out.push_str(&self.buf[..i]);
+            out.push('<');
+            self.buf.drain(..i + 1);
+        }
+    }
+
+    /// Removes a bare template residue word sitting directly at `i` in front
+    /// of another control token (with one optional leading space).
+    fn drop_residue_word(&mut self, i: usize) {
+        for word in TEMPLATE_RESIDUE_WORDS {
+            let plain = format!("{word}<|");
+            let spaced = format!(" {word}<|");
+            let (len, matched) = if self.buf[i..].starts_with(&plain) {
+                (word.len(), true)
+            } else if self.buf[i..].starts_with(&spaced) {
+                (word.len() + 1, true)
+            } else {
+                (0, false)
+            };
+            if matched {
+                self.buf.replace_range(i..i + len, "");
+                return;
+            }
+        }
+    }
+}
+
+/// One-shot variant of ContentFilter for non-streaming responses.
+fn sanitize_content(text: &str) -> String {
+    let mut filter = ContentFilter::new();
+    format!("{}{}", filter.feed(text), filter.flush())
+}
+
 /// Sends a non-streaming chat request through the adapter matching the
 /// provider's `adapter_type`. Unknown types fall back to openai_compat.
 /// Assistant text is sanitized at this single boundary (see sanitize_output).
@@ -189,15 +391,16 @@ pub async fn dispatch_chat(
         "gemini" => gemini::chat(http, base_url, api_key, request).await?,
         _ => openai_compat::chat(http, base_url, api_key, request).await?,
     };
+    response.content = sanitize_content(&response.content);
     response.content = sanitize_output(&response.content);
     Ok(response)
 }
 
 /// Opens a streaming chat request through the adapter matching the provider's
 /// `adapter_type`. Unknown types fall back to openai_compat. Each streamed
-/// delta is sanitized at this single boundary (see sanitize_output); a
-/// multi-byte dash never spans two deltas because every SSE chunk is a
-/// complete JSON string.
+/// delta passes through ContentFilter (tool-call blocks and template tokens,
+/// streaming-safe across chunk boundaries) and sanitize_output (long dashes)
+/// at this single boundary.
 pub async fn dispatch_chat_stream(
     http: &reqwest::Client,
     adapter_type: &str,
@@ -211,17 +414,37 @@ pub async fn dispatch_chat_stream(
         "gemini" => gemini::chat_stream(http, base_url, api_key, request).await?,
         _ => openai_compat::chat_stream(http, base_url, api_key, request).await?,
     };
-    Ok(Box::pin(stream.map(|event| {
-        event.map(|e| match e {
-            CanonicalEvent::Delta { content } => CanonicalEvent::Delta {
-                content: sanitize_output(&content),
-            },
-            CanonicalEvent::Reasoning { content } => CanonicalEvent::Reasoning {
-                content: sanitize_output(&content),
-            },
-            other => other,
-        })
-    })))
+    Ok(Box::pin(unfold(
+        (stream, ContentFilter::new(), VecDeque::new()),
+        |(mut stream, mut filter, mut queue)| async move {
+            loop {
+                if let Some(event) = queue.pop_front() {
+                    return Some((event, (stream, filter, queue)));
+                }
+                match stream.next().await {
+                    None => {
+                        let rest = sanitize_output(&filter.flush());
+                        if rest.is_empty() {
+                            return None;
+                        }
+                        queue.push_back(Ok(CanonicalEvent::Delta { content: rest }));
+                    }
+                    Some(Ok(CanonicalEvent::Delta { content })) => {
+                        let out = sanitize_output(&filter.feed(&content));
+                        if !out.is_empty() {
+                            queue.push_back(Ok(CanonicalEvent::Delta { content: out }));
+                        }
+                    }
+                    Some(Ok(CanonicalEvent::Reasoning { content })) => {
+                        queue.push_back(Ok(CanonicalEvent::Reasoning {
+                            content: sanitize_output(&content),
+                        }));
+                    }
+                    Some(other) => queue.push_back(other),
+                }
+            }
+        },
+    )))
 }
 
 #[cfg(test)]
@@ -235,5 +458,83 @@ mod tests {
         assert_eq!(sanitize_output("x \u{2E3A} y"), "x, y");
         assert_eq!(sanitize_output("angka 5\u{2013}10"), "angka 5\u{2013}10");
         assert_eq!(sanitize_output("tanpa dash"), "tanpa dash");
+    }
+
+    #[test]
+    fn content_filter_drops_native_tool_call_block() {
+        assert_eq!(
+            sanitize_content(
+                "sebelum <|invoke name=\"tool:BashTool::run_in_terminal\">>\n\
+                 <parameter name=\"command\">Get-ChildItem</parameter>\n\
+                 <parameter name=\"description\">list</parameter>\n\
+                 </invoke> sesudah"
+            ),
+            "sebelum  sesudah"
+        );
+    }
+
+    #[test]
+    fn content_filter_strips_control_tokens_and_residue_words() {
+        assert_eq!(
+            sanitize_content("<|close|>argument<|sep|><|close|>call<|sep|>hai"),
+            "hai"
+        );
+    }
+
+    #[test]
+    fn content_filter_handles_tool_block_split_across_deltas() {
+        let mut filter = ContentFilter::new();
+        let mut out = filter.feed("sebelum <|invoke name=\"tool:Bash");
+        out.push_str(&filter.feed("Tool::run_in_terminal\">><parameter>ls"));
+        out.push_str(&filter.feed("</parameter></invoke> ok"));
+        out.push_str(&filter.flush());
+        assert_eq!(out, "sebelum  ok");
+        assert!(!out.contains("invoke"));
+    }
+
+    #[test]
+    fn content_filter_handles_token_split_across_deltas() {
+        let mut filter = ContentFilter::new();
+        let mut out = filter.feed("teks <|se");
+        out.push_str(&filter.feed("p|> lanjut"));
+        assert_eq!(out, "teks  lanjut");
+    }
+
+    #[test]
+    fn content_filter_preserves_regular_markup_and_text() {
+        assert_eq!(
+            sanitize_content("<div>halo</div> a<b dan c"),
+            "<div>halo</div> a<b dan c"
+        );
+        assert_eq!(
+            sanitize_content("tanpa pola sama sekali"),
+            "tanpa pola sama sekali"
+        );
+    }
+
+    #[test]
+    fn content_filter_flush_drops_unterminated_invoke_block() {
+        let mut filter = ContentFilter::new();
+        let out = filter.feed("teks <|invoke name=\"x\">>potongan");
+        assert_eq!(out, "teks ");
+        assert_eq!(filter.flush(), "");
+    }
+
+    #[test]
+    fn content_filter_flush_drops_unterminated_control_token() {
+        let mut filter = ContentFilter::new();
+        let out = filter.feed("teks <|sep");
+        assert_eq!(out, "teks ");
+        assert_eq!(filter.flush(), "");
+    }
+
+    #[test]
+    fn content_filter_preserves_markdown_with_special_looking_text() {
+        // A `<` followed by non-`|` text is regular markup and survives,
+        // even when it is the last character of a delta.
+        let mut filter = ContentFilter::new();
+        let mut out = filter.feed("nilai < 10 dan");
+        out.push_str(&filter.feed(" x > 5"));
+        assert_eq!(out, "nilai < 10 dan x > 5");
     }
 }
