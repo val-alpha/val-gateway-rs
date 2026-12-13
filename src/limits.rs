@@ -175,6 +175,7 @@ pub async fn enforce_limits(
         match state.limiter.hit(client_key.id, limit, now) {
             Ok(left) => remaining.rpm = Some(left),
             Err(retry_after) => {
+                remaining.rpm = Some(0);
                 return Err(limited_response(
                     &remaining,
                     Some(retry_after),
@@ -365,6 +366,10 @@ mod tests {
         let second = enforce_limits(&state, &client_key, None).await.unwrap_err();
         assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(second.headers().get(header::RETRY_AFTER).is_some());
+        assert_eq!(
+            second.headers().get("x-ratelimit-remaining-rpm"),
+            Some(&HeaderValue::from_static("0"))
+        );
     }
 
     async fn seed_client_key(state: &AppState, id: i64) {
