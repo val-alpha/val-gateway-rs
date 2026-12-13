@@ -210,6 +210,8 @@ struct RouteRow {
     enabled: bool,
     context_label: String,
     context_input: String,
+    cache_label: String,
+    cache_input: String,
     targets: Vec<TargetRow>,
 }
 
@@ -265,6 +267,7 @@ struct LogRow {
     cache_read_tokens: i64,
     cost: String,
     latency_ms: i64,
+    cache_hit: bool,
 }
 
 #[derive(Template)]
@@ -287,6 +290,7 @@ struct AdminTemplate {
     prices: Vec<PriceRow>,
     provider_options: Vec<OptionRow>,
     route_options: Vec<OptionRow>,
+    cache_entries: i64,
 }
 
 fn optional_i64_label(value: Option<i64>) -> String {
@@ -504,7 +508,7 @@ async fn build_dashboard(
 
     let log_rows = sqlx::query(
         "SELECT route, model, provider, client_key_id, prompt_tokens, \
-                completion_tokens, cache_read_tokens, cost, latency_ms, status, created_at \
+                completion_tokens, cache_read_tokens, cost, latency_ms, status, cache_hit, created_at \
          FROM request_logs ORDER BY id DESC LIMIT 50",
     )
     .fetch_all(&state.db)
@@ -539,6 +543,7 @@ async fn build_dashboard(
                 cache_read_tokens: row.get("cache_read_tokens"),
                 cost: format!("{:.4}", row.get::<f64, _>("cost")),
                 latency_ms: row.get("latency_ms"),
+                cache_hit: row.get::<i64, _>("cache_hit") == 1,
             }
         })
         .collect();
@@ -597,7 +602,7 @@ async fn build_dashboard(
         .collect();
 
     let route_rows = sqlx::query(
-        "SELECT id, name, system_prompt, system_prompt_mode, enabled, context_length FROM routes ORDER BY id",
+        "SELECT id, name, system_prompt, system_prompt_mode, enabled, context_length, cache_ttl_seconds FROM routes ORDER BY id",
     )
     .fetch_all(&state.db)
     .await
@@ -634,6 +639,7 @@ async fn build_dashboard(
             })
             .collect();
         let route_ctx: Option<i64> = row.get("context_length");
+        let route_cache: Option<i64> = row.get("cache_ttl_seconds");
         routes.push(RouteRow {
             id,
             name: name.clone(),
@@ -642,6 +648,8 @@ async fn build_dashboard(
             enabled: row.get::<i64, _>("enabled") == 1,
             context_label: route_ctx.map(format_tokens).unwrap_or_default(),
             context_input: route_ctx.map(|v| v.to_string()).unwrap_or_default(),
+            cache_label: route_cache.map(|v| format!("{v}s")).unwrap_or_default(),
+            cache_input: route_cache.map(|v| v.to_string()).unwrap_or_default(),
             targets,
         });
         route_options.push(OptionRow { id, label: name });
@@ -706,6 +714,8 @@ async fn build_dashboard(
         })
         .collect();
 
+    let cache_entries = crate::cache::entry_count(&state.db).await.unwrap_or(0);
+
     Ok(AdminTemplate {
         today,
         usage: usage_rows,
@@ -724,6 +734,7 @@ async fn build_dashboard(
         prices,
         provider_options,
         route_options,
+        cache_entries,
     })
 }
 
@@ -887,7 +898,7 @@ pub async fn create_route(
     let body = match form_body(
         &form,
         &["name", "system_prompt", "system_prompt_mode"],
-        &["context_length"],
+        &["context_length", "cache_ttl_seconds"],
     ) {
         Ok(body) => body,
         Err(error) => return error_page(&error.to_string()),
@@ -931,6 +942,14 @@ pub async fn delete_route(
 ) -> Response {
     guarded!(state, headers);
     let _ = admin::delete_route(State(state.clone()), admin_headers(&state), Path(id)).await;
+    dashboard_redirect()
+}
+
+/// POST /admin/ui/cache/purge: drops every cached response, then the
+/// dashboard shows the updated entry count.
+pub async fn purge_cache(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    guarded!(state, headers);
+    let _ = admin::purge_cache(State(state.clone()), admin_headers(&state)).await;
     dashboard_redirect()
 }
 
@@ -1133,6 +1152,9 @@ pub async fn edit_route(
         body["system_prompt_mode"] = json!(mode.trim());
     }
     if let Err(error) = nullable_numeric(&form, &mut body, "context_length") {
+        return error_page(&error.to_string());
+    }
+    if let Err(error) = nullable_numeric(&form, &mut body, "cache_ttl_seconds") {
         return error_page(&error.to_string());
     }
     match admin::update_route(

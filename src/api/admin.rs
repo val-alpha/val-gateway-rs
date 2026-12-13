@@ -418,7 +418,7 @@ pub async fn list_routes(
     require_admin(&state, &headers)?;
 
     let route_rows = sqlx::query(
-        "SELECT id, name, system_prompt, system_prompt_mode, enabled, context_length FROM routes ORDER BY id",
+        "SELECT id, name, system_prompt, system_prompt_mode, enabled, context_length, cache_ttl_seconds FROM routes ORDER BY id",
     )
     .fetch_all(&state.db)
     .await
@@ -460,6 +460,7 @@ pub async fn list_routes(
                 "system_prompt_mode": row.get::<String, _>("system_prompt_mode"),
                 "enabled": row.get::<i64, _>("enabled") == 1,
                 "context_length": row.get::<Option<i64>, _>("context_length"),
+                "cache_ttl_seconds": row.get::<Option<i64>, _>("cache_ttl_seconds"),
                 "targets": targets,
             })
         })
@@ -483,14 +484,16 @@ pub async fn create_route(
         "system_prompt_mode",
     )?;
     let context_length = optional_i64(&body, "context_length")?.filter(|v| *v > 0);
+    let cache_ttl_seconds = optional_i64(&body, "cache_ttl_seconds")?.filter(|v| *v > 0);
 
     let result = sqlx::query(
-        "INSERT INTO routes (name, system_prompt, system_prompt_mode, context_length) VALUES (?, ?, ?, ?)",
+        "INSERT INTO routes (name, system_prompt, system_prompt_mode, context_length, cache_ttl_seconds) VALUES (?, ?, ?, ?, ?)",
     )
     .bind(name)
     .bind(system_prompt)
     .bind(mode)
     .bind(context_length)
+    .bind(cache_ttl_seconds)
     .execute(&state.db)
     .await
     .map_err(|e| {
@@ -516,7 +519,7 @@ pub async fn update_route(
     require_admin(&state, &headers)?;
 
     let row = sqlx::query(
-        "SELECT name, system_prompt, system_prompt_mode, enabled, context_length FROM routes WHERE id = ?",
+        "SELECT name, system_prompt, system_prompt_mode, enabled, context_length, cache_ttl_seconds FROM routes WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(&state.db)
@@ -529,6 +532,7 @@ pub async fn update_route(
     let mut mode: String = row.get("system_prompt_mode");
     let mut enabled: i64 = row.get("enabled");
     let mut context_length: Option<i64> = row.get("context_length");
+    let mut cache_ttl_seconds: Option<i64> = row.get("cache_ttl_seconds");
 
     if let Some(value) = optional_string(&body, "name")? {
         name = value;
@@ -556,15 +560,26 @@ pub async fn update_route(
     } else if explicit_null(&body, "context_length") {
         context_length = None;
     }
+    if let Some(value) = optional_i64(&body, "cache_ttl_seconds")? {
+        if value <= 0 {
+            return Err(ApiError::bad_request(
+                "cache_ttl_seconds must be a positive second count",
+            ));
+        }
+        cache_ttl_seconds = Some(value);
+    } else if explicit_null(&body, "cache_ttl_seconds") {
+        cache_ttl_seconds = None;
+    }
 
     sqlx::query(
-        "UPDATE routes SET name = ?, system_prompt = ?, system_prompt_mode = ?, enabled = ?, context_length = ? WHERE id = ?",
+        "UPDATE routes SET name = ?, system_prompt = ?, system_prompt_mode = ?, enabled = ?, context_length = ?, cache_ttl_seconds = ? WHERE id = ?",
     )
     .bind(&name)
     .bind(&system_prompt)
     .bind(&mode)
     .bind(enabled)
     .bind(context_length)
+    .bind(cache_ttl_seconds)
     .bind(id)
     .execute(&state.db)
     .await
@@ -1030,7 +1045,7 @@ pub async fn usage_logs(
     let limit = query.limit.unwrap_or(50);
     let rows = sqlx::query(
         "SELECT id, route, model, provider, key_id, client_key_id, prompt_tokens, \
-         completion_tokens, cache_read_tokens, cost, latency_ms, status, created_at \
+         completion_tokens, cache_read_tokens, cost, latency_ms, status, cache_hit, created_at \
          FROM request_logs ORDER BY id DESC LIMIT ?",
     )
     .bind(limit)
@@ -1054,12 +1069,27 @@ pub async fn usage_logs(
                 "cost": row.get::<f64, _>("cost"),
                 "latency_ms": row.get::<i64, _>("latency_ms"),
                 "status": row.get::<i64, _>("status"),
+                "cache_hit": row.get::<i64, _>("cache_hit") == 1,
                 "created_at": row.get::<String, _>("created_at"),
             })
         })
         .collect();
 
     Ok(Json(json!({"logs": logs})))
+}
+
+// ----------------------------------------------------------- response cache
+
+/// DELETE /admin/cache: drops every cached response; returns how many
+/// entries were removed.
+pub async fn purge_cache(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers)?;
+
+    let deleted = crate::cache::purge(&state.db).await.map_err(db_error)?;
+    Ok(Json(json!({"deleted": deleted})))
 }
 
 // ------------------------------------------------------------ model prices

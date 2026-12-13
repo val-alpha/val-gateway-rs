@@ -159,8 +159,11 @@ pub struct ChatResponse {
     pub usage: Usage,
 }
 
-/// Canonical streaming event emitted by every adapter's stream.
-#[derive(Debug, Clone)]
+/// Canonical streaming event emitted by every adapter's stream. Serializing a
+/// finished event sequence lets the response cache replay a stream through the
+/// original render path (D5 later phase).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
 pub enum CanonicalEvent {
     Delta {
         content: String,
@@ -178,7 +181,9 @@ pub enum CanonicalEvent {
     /// each `index` and stream argument fragments into it.
     ToolCallDelta {
         index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         arguments: String,
     },
@@ -188,6 +193,7 @@ pub enum CanonicalEvent {
         /// OpenAI-format token log probabilities from the last upstream
         /// choice, passed through for clients that requested `logprobs`.
         /// None for upstreams that do not report them (Anthropic, Gemini).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         logprobs: Option<Value>,
     },
 }

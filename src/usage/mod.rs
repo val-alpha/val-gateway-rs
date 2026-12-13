@@ -14,6 +14,9 @@ pub struct LogEntry {
     pub cache_read_tokens: u64,
     pub latency_ms: i64,
     pub status: i64,
+    /// True when the response came from the gateway's exact-match response
+    /// cache: no upstream call was made, so token counts stay zero.
+    pub cache_hit: bool,
 }
 
 /// Upstream model pricing, per million tokens.
@@ -88,8 +91,8 @@ pub async fn log_request(db: &SqlitePool, entry: &LogEntry) -> Result<f64, sqlx:
     sqlx::query(
         "INSERT INTO request_logs \
          (route, model, provider, key_id, client_key_id, prompt_tokens, completion_tokens, \
-          cache_read_tokens, cost, latency_ms, status) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          cache_read_tokens, cost, latency_ms, status, cache_hit) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&entry.route)
     .bind(&entry.model)
@@ -102,6 +105,7 @@ pub async fn log_request(db: &SqlitePool, entry: &LogEntry) -> Result<f64, sqlx:
     .bind(cost)
     .bind(entry.latency_ms)
     .bind(entry.status)
+    .bind(entry.cache_hit)
     .execute(db)
     .await?;
     Ok(cost)
@@ -260,6 +264,7 @@ mod tests {
             cache_read_tokens: 0,
             latency_ms: 42,
             status: 200,
+            cache_hit: false,
         };
         let cost = log_request(&pool, &entry).await.unwrap();
         assert!((cost - 10.5).abs() < 1e-9);

@@ -276,7 +276,13 @@
     </section>
 
     <section id="routes" class="rounded-lg border border-edge/60 bg-card p-5">
-      <h2 class="mb-3 font-head text-sm font-semibold uppercase tracking-wide">Routes</h2>
+      <div class="mb-3 flex items-center justify-between gap-3">
+        <h2 class="font-head text-sm font-semibold uppercase tracking-wide">Routes</h2>
+        <form method="post" action="/admin/ui/cache/purge" class="flex items-center gap-2" title="Exact-match response cache (D5)">
+          <span class="text-[12px] text-dim">Response cache: {{ cache_entries }} entries</span>
+          {{ ui::btn_delete(text="Purge cache") }}
+        </form>
+      </div>
       <div class="overflow-x-auto">
         <table class="w-full table-fixed border-collapse text-[13px]">
           <colgroup><col class="w-[14%]"><col class="w-[12%]"><col class="w-[30%]"><col class="w-[22%]"><col class="w-[10%]"><col class="w-[12%]"></colgroup>
@@ -287,6 +293,7 @@
               <td class="break-words border-b border-edge/40 px-3 py-2">
                 {{ route.name }}
                 {% if !route.context_label.is_empty() %}<span class="ml-1 inline-block rounded-full bg-panel px-2 py-0.5 font-head text-[11px] text-dim" title="Alias context length override">ctx {{ route.context_label }}</span>{% endif %}
+                {% if !route.cache_label.is_empty() %}<span class="ml-1 inline-block rounded-full bg-accent/15 px-2 py-0.5 font-head text-[11px] text-accent" title="Exact-match response cache TTL">cache {{ route.cache_label }}</span>{% endif %}
               </td>
               <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ ui::badge(text=route.system_prompt_mode) }}</td>
               <td class="border-b border-edge/40 px-3 py-2 text-[12px] text-dim">{% if !route.system_prompt.is_empty() %}<p class="line-clamp-3 whitespace-normal break-words" title="{{ route.system_prompt }}">{{ route.system_prompt }}</p>{% else %}<span class="text-dim/60">none</span>{% endif %}</td>
@@ -337,6 +344,7 @@
                       </div>
                       <div>{{ ui::label(for_id="route-{{ route.id }}-prompt", text="System prompt (empty clears it)") }}<textarea id="route-{{ route.id }}-prompt" name="system_prompt" rows="4" class="{{ ui::input_cls() }} resize-y">{{ route.system_prompt }}</textarea></div>
                       <div>{{ ui::label(for_id="route-{{ route.id }}-ctx", text="Context length (tokens, empty = from targets)") }}<input id="route-{{ route.id }}-ctx" name="context_length" type="number" min="1" value="{{ route.context_input }}" class="{{ ui::input_cls() }}"></div>
+                      <div>{{ ui::label(for_id="route-{{ route.id }}-cache", text="Response cache TTL (seconds, empty = off)") }}<input id="route-{{ route.id }}-cache" name="cache_ttl_seconds" type="number" min="1" value="{{ route.cache_input }}" class="{{ ui::input_cls() }}"></div>
                       {{ ui::btn_save(text="Save") }}
                     </form>
                   </details>
@@ -349,7 +357,7 @@
       </div>
       <details class="mt-4">
         <summary class="cursor-pointer text-sm text-dim transition-colors hover:text-ink">Add route</summary>
-        <form method="post" action="/admin/ui/routes/create" class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <form method="post" action="/admin/ui/routes/create" class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
           <div>{{ ui::label(for_id="route-name", text="Name (alias)") }}<input id="route-name" name="name" required class="{{ ui::input_cls() }}"></div>
           <div>{{ ui::label(for_id="route-mode", text="Prompt mode") }}
             <select id="route-mode" name="system_prompt_mode" class="{{ ui::input_cls() }}">
@@ -360,7 +368,8 @@
           </div>
           <div class="sm:col-span-2 lg:col-span-2">{{ ui::label(for_id="route-prompt", text="System prompt") }}<textarea id="route-prompt" name="system_prompt" rows="3" placeholder="Optional. Leave empty for none." class="{{ ui::input_cls() }} resize-y"></textarea></div>
           <div>{{ ui::label(for_id="route-ctx", text="Context length (tokens, empty = from targets)") }}<input id="route-ctx" name="context_length" type="number" min="1" class="{{ ui::input_cls() }}"></div>
-          <div class="flex items-end sm:col-span-2 lg:col-span-4">{{ ui::btn_primary(text="Create") }}</div>
+          <div>{{ ui::label(for_id="route-cache", text="Response cache TTL (seconds, empty = off)") }}<input id="route-cache" name="cache_ttl_seconds" type="number" min="1" class="{{ ui::input_cls() }}"></div>
+          <div class="flex items-end sm:col-span-2 lg:col-span-5">{{ ui::btn_primary(text="Create") }}</div>
         </form>
       </details>
       <details class="mt-2">
@@ -509,7 +518,7 @@
               <tr class="transition-colors hover:bg-panel/50">
                 <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2 font-head text-[12px] text-dim">{{ log.created_at }}</td>
                 <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ log.route }}</td>
-                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2 text-dim">{{ log.provider }}</td>
+                <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2 text-dim">{% if log.cache_hit %}<span class="inline-block rounded-full bg-accent/20 px-2 py-0.5 font-head text-[11px] text-accent" title="Served from the response cache">cache</span>{% else %}{{ log.provider }}{% endif %}</td>
                 <td class="border-b border-edge/40 px-3 py-2 font-head text-[12px]">{{ log.model }}</td>
                 <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{% if log.status_class == "ok" %}<span class="inline-block rounded-full bg-accent/20 px-2 py-0.5 font-head text-[11px] text-accent">{{ log.status }}</span>{% elif log.status_class == "warn" %}<span class="inline-block rounded-full bg-warn/20 px-2 py-0.5 font-head text-[11px] text-warn">{{ log.status }}</span>{% else %}<span class="inline-block rounded-full bg-danger/20 px-2 py-0.5 font-head text-[11px] text-danger">{{ log.status }}</span>{% endif %}</td>
                 <td class="whitespace-nowrap border-b border-edge/40 px-3 py-2">{{ log.prompt_tokens }}</td>

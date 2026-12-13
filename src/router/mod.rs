@@ -53,6 +53,8 @@ pub struct ResolvedRoute {
     pub name: String,
     pub system_prompt: String,
     pub system_prompt_mode: SystemPromptMode,
+    /// Exact-match response cache TTL in seconds (D5 later phase); 0 opts out.
+    pub cache_ttl_seconds: i64,
     pub targets: Vec<Target>,
 }
 
@@ -129,7 +131,8 @@ impl ResolvedRoute {
 /// Resolves a model alias to its enabled route with all enabled targets.
 pub async fn resolve(pool: &SqlitePool, alias: &str) -> Result<Option<ResolvedRoute>, ApiError> {
     let route = sqlx::query(
-        "SELECT id, name, system_prompt, system_prompt_mode FROM routes WHERE name = ? AND enabled = 1",
+        "SELECT id, name, system_prompt, system_prompt_mode, COALESCE(cache_ttl_seconds, 0) AS cache_ttl_seconds \
+         FROM routes WHERE name = ? AND enabled = 1",
     )
     .bind(alias)
     .fetch_optional(pool)
@@ -176,6 +179,7 @@ pub async fn resolve(pool: &SqlitePool, alias: &str) -> Result<Option<ResolvedRo
         name: route.get("name"),
         system_prompt: route.get("system_prompt"),
         system_prompt_mode,
+        cache_ttl_seconds: route.get("cache_ttl_seconds"),
         targets,
     }))
 }
@@ -217,6 +221,7 @@ mod tests {
             name: "test".to_string(),
             system_prompt: prompt.to_string(),
             system_prompt_mode: mode,
+            cache_ttl_seconds: 0,
             targets: vec![],
         }
     }

@@ -52,6 +52,7 @@ All `/admin` endpoints require `Authorization: Bearer <ADMIN_TOKEN>`.
 - `GET /admin/usage/summary?group_by=model|provider|route|client_key&from&to`
 - `GET /admin/usage/top-models?limit=10&from&to`
 - `GET /admin/usage/logs?limit=50`
+- `DELETE /admin/cache` (drops every cached response, returns `{"deleted": n}`)
 
 `from`/`to` are UTC dates (`YYYY-MM-DD`, inclusive) and default to today.
 
@@ -240,6 +241,33 @@ Fields the gateway manages itself (`model`, `messages`, `stream`,
 `max_tokens`, `temperature`) always win and are never overridden by extras.
 The Anthropic and Gemini adapters ignore extras because their upstream
 payload shapes differ.
+
+## Response cache (exact match)
+
+A route can opt in by setting `cache_ttl_seconds` (REST `cache_ttl_seconds`
+field, or the UI form on the route). While it is set, the gateway answers
+identical requests from its own SQLite table without contacting any upstream:
+
+- The cache key is the SHA-256 of the wire format (`openai` or `anthropic`),
+  the route id and the canonical request after the route's system prompt is
+  applied, so messages, sampling parameters, tools, provider-specific extras
+  and the stream flag all take part.
+- Hits and misses are visible in the `X-Cache` response header (`HIT`/`MISS`);
+  the header is absent when the route has no TTL set or the request bypassed.
+- A client skips the cache for one call with `X-Cache: bypass`.
+- Streaming responses are captured as their canonical event sequence and
+  replayed through the original render path; cached SSE responses therefore
+  repeat the id and timestamps of the original response.
+- Cache hits are logged in `request_logs` with `cache_hit = 1` and zero token
+  counts: no upstream call was made, so no tokens are charged to the client
+  key.
+- Entries expire against the route's current TTL (lowering the TTL shortens
+  existing entries on the next read); storing prunes the route's expired rows,
+  and `DELETE /admin/cache` or the dashboard's Purge cache button clears
+  everything.
+- The cache lives at the route level: retargeting a route or changing its
+  system prompt produces new keys, but changing a target's upstream model does
+  not invalidate existing entries.
 
 ## Client key limits
 

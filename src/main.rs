@@ -1,5 +1,6 @@
 mod api;
 mod auth;
+mod cache;
 mod config;
 mod crypto;
 mod db;
@@ -11,7 +12,7 @@ mod router;
 mod state;
 mod usage;
 
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use axum::Router;
 
 #[tokio::main]
@@ -79,6 +80,7 @@ async fn main() -> anyhow::Result<()> {
             "/admin/model-prices",
             get(api::admin::list_model_prices).post(api::admin::set_model_price),
         )
+        .route("/admin/cache", delete(api::admin::purge_cache))
         .route("/admin/ui", get(api::web::dashboard))
         .route(
             "/admin/ui/login",
@@ -131,6 +133,7 @@ async fn main() -> anyhow::Result<()> {
             post(api::web::delete_client_key),
         )
         .route("/admin/ui/prices/set", post(api::web::set_price))
+        .route("/admin/ui/cache/purge", post(api::web::purge_cache))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;

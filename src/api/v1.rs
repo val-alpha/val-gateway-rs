@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use crate::api::anthropic;
 use crate::auth;
+use crate::cache;
 use crate::error::ApiError;
 use crate::limits;
 use crate::providers::{
@@ -229,6 +230,7 @@ impl StreamLog {
             cache_read_tokens: usage.as_ref().map(|u| u.cache_read_tokens).unwrap_or(0),
             latency_ms,
             status,
+            cache_hit: false,
         };
         let _ = persist_log(&self.db, entry, Some(self.client_key_id), status).await;
     }
@@ -252,6 +254,7 @@ async fn log_failure(
         cache_read_tokens: 0,
         latency_ms,
         status: error.status_code().as_u16() as i64,
+        cache_hit: false,
     };
     let status = entry.status;
     persist_log(&state.db, entry, Some(client_key_id), status).await;
@@ -482,6 +485,150 @@ fn exhausted_error(last_failure: &Option<String>) -> ApiError {
     ApiError::unavailable(format!("all targets and keys failed{detail}"))
 }
 
+/// Cache identity for one request (D5 later phase): present only when the
+/// route opted in with a positive TTL and the client did not send
+/// `X-Cache: bypass`.
+#[derive(Clone)]
+struct CacheContext {
+    key: String,
+    ttl_seconds: i64,
+    route_id: i64,
+    route_name: String,
+    format: &'static str,
+}
+
+impl CacheContext {
+    fn for_request(
+        format: &'static str,
+        headers: &HeaderMap,
+        route: &ResolvedRoute,
+        request: &ChatRequest,
+    ) -> Option<CacheContext> {
+        if route.cache_ttl_seconds <= 0 || cache::is_bypass(headers) {
+            return None;
+        }
+        Some(CacheContext {
+            key: cache::cache_key(format, route.id, request),
+            ttl_seconds: route.cache_ttl_seconds,
+            route_id: route.id,
+            route_name: route.name.clone(),
+            format,
+        })
+    }
+
+    async fn lookup(&self, state: &AppState) -> Option<cache::CachedResponse> {
+        match cache::lookup(&state.db, &self.key, self.ttl_seconds).await {
+            Ok(hit) => hit,
+            Err(error) => {
+                tracing::warn!("response cache lookup failed: {error}");
+                None
+            }
+        }
+    }
+
+    async fn store(&self, db: &SqlitePool, model: &str, body: &str) {
+        let entry = cache::Entry {
+            key: &self.key,
+            route_id: self.route_id,
+            route_name: &self.route_name,
+            format: self.format,
+        };
+        if let Err(error) = cache::store(db, &entry, model, body, self.ttl_seconds).await {
+            tracing::warn!("response cache store failed: {error}");
+        }
+    }
+}
+
+fn cache_header(response: &mut axum::response::Response, hit: bool) {
+    let value = if hit { "HIT" } else { "MISS" };
+    if let Ok(value) = axum::http::HeaderValue::from_str(value) {
+        response.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-cache"),
+            value,
+        );
+    }
+}
+
+/// Persists a cache hit in request_logs with zero token counts: the response
+/// was served locally, so no upstream tokens were spent and the client key is
+/// not charged.
+async fn log_cache_hit(
+    state: &AppState,
+    route: &str,
+    model: &str,
+    client_key_id: i64,
+    latency_ms: i64,
+) {
+    persist_log(
+        &state.db,
+        LogEntry {
+            route: route.to_string(),
+            model: model.to_string(),
+            provider: None,
+            key_id: None,
+            client_key_id: Some(client_key_id),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cache_read_tokens: 0,
+            latency_ms,
+            status: 200,
+            cache_hit: true,
+        },
+        Some(client_key_id),
+        200,
+    )
+    .await;
+}
+
+/// Accumulates canonical events while the client consumes the stream, so a
+/// cache-enabled route can store the finished sequence and replay it through
+/// the original render path later. A stream that errors or ends without a
+/// Finish event is never stored.
+struct StreamCapture {
+    db: SqlitePool,
+    context: CacheContext,
+    model: String,
+    events: Vec<CanonicalEvent>,
+    stored: bool,
+}
+
+impl StreamCapture {
+    async fn persist(&mut self) {
+        self.stored = true;
+        let body = match serde_json::to_string(&self.events) {
+            Ok(body) => body,
+            Err(error) => {
+                tracing::warn!("response cache serialization failed: {error}");
+                return;
+            }
+        };
+        self.context.store(&self.db, &self.model, &body).await;
+    }
+}
+
+fn capture_stream(mut inner: EventStream, mut capture: StreamCapture) -> EventStream {
+    Box::pin(async_stream::stream! {
+        while let Some(item) = inner.next().await {
+            match item {
+                Ok(event) => {
+                    if !capture.stored {
+                        let finished = matches!(event, CanonicalEvent::Finish { .. });
+                        capture.events.push(event.clone());
+                        if finished {
+                            capture.persist().await;
+                        }
+                    }
+                    yield Ok(event);
+                }
+                Err(error) => {
+                    capture.stored = true;
+                    yield Err(error);
+                }
+            }
+        }
+    })
+}
+
 /// Maps OpenAI's newer `max_completion_tokens` onto the canonical
 /// `max_tokens` when the client sent only the former.
 fn map_max_completion_tokens(body: &mut Value) {
@@ -535,9 +682,49 @@ pub async fn chat_completions(
         Err(response) => return Ok(response),
     };
 
+    let cache_context = CacheContext::for_request("openai", &headers, &route, &request);
+    let started = Instant::now();
+
     if request.stream {
-        let started = Instant::now();
+        if let Some(context) = &cache_context {
+            if let Some(hit) = context.lookup(&state).await {
+                match serde_json::from_str::<Vec<CanonicalEvent>>(&hit.body) {
+                    Ok(events) => {
+                        let latency_ms = started.elapsed().as_millis() as i64;
+                        log_cache_hit(&state, &route.name, &hit.model, client_key.id, latency_ms)
+                            .await;
+                        let replay: EventStream =
+                            Box::pin(futures_util::stream::iter(events.into_iter().map(Ok)));
+                        let stream = render_openai_stream(request.model.clone(), replay, None);
+                        let mut response = Sse::new(stream)
+                            .keep_alive(KeepAlive::default())
+                            .into_response();
+                        cache_header(&mut response, true);
+                        response.headers_mut().extend(remaining.headers());
+                        return Ok(response);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            "response cache body is not a valid event sequence; serving fresh: {error}"
+                        );
+                    }
+                }
+            }
+        }
         let (events, served) = open_stream(&state, &route, &request, &session).await?;
+        let events = match &cache_context {
+            Some(context) => capture_stream(
+                events,
+                StreamCapture {
+                    db: state.db.clone(),
+                    context: context.clone(),
+                    model: served.model.clone(),
+                    events: Vec::new(),
+                    stored: false,
+                },
+            ),
+            None => events,
+        };
         let log = StreamLog {
             db: state.db.clone(),
             route: route.name.clone(),
@@ -545,15 +732,32 @@ pub async fn chat_completions(
             client_key_id: client_key.id,
             started,
         };
-        let stream = render_openai_stream(request.model.clone(), events, log);
+        let stream = render_openai_stream(request.model.clone(), events, Some(log));
         let mut response = Sse::new(stream)
             .keep_alive(KeepAlive::default())
             .into_response();
+        if cache_context.is_some() {
+            cache_header(&mut response, false);
+        }
         response.headers_mut().extend(remaining.headers());
         return Ok(response);
     }
 
-    let started = Instant::now();
+    if let Some(context) = &cache_context {
+        if let Some(hit) = context.lookup(&state).await {
+            let latency_ms = started.elapsed().as_millis() as i64;
+            log_cache_hit(&state, &route.name, &hit.model, client_key.id, latency_ms).await;
+            let mut response = (
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                hit.body,
+            )
+                .into_response();
+            cache_header(&mut response, true);
+            response.headers_mut().extend(remaining.headers());
+            return Ok(response);
+        }
+    }
+
     match execute_non_stream(&state, &route, &request, &session).await {
         Ok((response, served)) => {
             let latency_ms = started.elapsed().as_millis() as i64;
@@ -570,6 +774,7 @@ pub async fn chat_completions(
                     cache_read_tokens: response.usage.cache_read_tokens,
                     latency_ms,
                     status: 200,
+                    cache_hit: false,
                 },
                 Some(client_key.id),
                 200,
@@ -597,7 +802,7 @@ pub async fn chat_completions(
             if let Some(logprobs) = &response.logprobs {
                 choice["logprobs"] = logprobs.clone();
             }
-            let mut response = Json(json!({
+            let payload = json!({
                 "id": random_request_id("chatcmpl"),
                 "object": "chat.completion",
                 "created": auth::unix_now(),
@@ -611,8 +816,19 @@ pub async fn chat_completions(
                         "cached_tokens": response.usage.cache_read_tokens,
                     },
                 }
-            }))
-            .into_response();
+            });
+            let body = payload.to_string();
+            if let Some(context) = &cache_context {
+                context.store(&state.db, &served.model, &body).await;
+            }
+            let mut response = (
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                body,
+            )
+                .into_response();
+            if cache_context.is_some() {
+                cache_header(&mut response, false);
+            }
             response.headers_mut().extend(remaining.headers());
             Ok(response)
         }
@@ -657,9 +873,49 @@ pub async fn messages(
         Err(response) => return Ok(response),
     };
 
+    let cache_context = CacheContext::for_request("anthropic", &headers, &route, &request);
+    let started = Instant::now();
+
     if request.stream {
-        let started = Instant::now();
+        if let Some(context) = &cache_context {
+            if let Some(hit) = context.lookup(&state).await {
+                match serde_json::from_str::<Vec<CanonicalEvent>>(&hit.body) {
+                    Ok(events) => {
+                        let latency_ms = started.elapsed().as_millis() as i64;
+                        log_cache_hit(&state, &route.name, &hit.model, client_key.id, latency_ms)
+                            .await;
+                        let replay: EventStream =
+                            Box::pin(futures_util::stream::iter(events.into_iter().map(Ok)));
+                        let stream = render_anthropic_stream(request.model.clone(), replay, None);
+                        let mut response = Sse::new(stream)
+                            .keep_alive(KeepAlive::default())
+                            .into_response();
+                        cache_header(&mut response, true);
+                        response.headers_mut().extend(remaining.headers());
+                        return Ok(response);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            "response cache body is not a valid event sequence; serving fresh: {error}"
+                        );
+                    }
+                }
+            }
+        }
         let (events, served) = open_stream(&state, &route, &request, &session).await?;
+        let events = match &cache_context {
+            Some(context) => capture_stream(
+                events,
+                StreamCapture {
+                    db: state.db.clone(),
+                    context: context.clone(),
+                    model: served.model.clone(),
+                    events: Vec::new(),
+                    stored: false,
+                },
+            ),
+            None => events,
+        };
         let log = StreamLog {
             db: state.db.clone(),
             route: route.name.clone(),
@@ -667,15 +923,32 @@ pub async fn messages(
             client_key_id: client_key.id,
             started,
         };
-        let stream = render_anthropic_stream(request.model.clone(), events, log);
+        let stream = render_anthropic_stream(request.model.clone(), events, Some(log));
         let mut response = Sse::new(stream)
             .keep_alive(KeepAlive::default())
             .into_response();
+        if cache_context.is_some() {
+            cache_header(&mut response, false);
+        }
         response.headers_mut().extend(remaining.headers());
         return Ok(response);
     }
 
-    let started = Instant::now();
+    if let Some(context) = &cache_context {
+        if let Some(hit) = context.lookup(&state).await {
+            let latency_ms = started.elapsed().as_millis() as i64;
+            log_cache_hit(&state, &route.name, &hit.model, client_key.id, latency_ms).await;
+            let mut response = (
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                hit.body,
+            )
+                .into_response();
+            cache_header(&mut response, true);
+            response.headers_mut().extend(remaining.headers());
+            return Ok(response);
+        }
+    }
+
     match execute_non_stream(&state, &route, &request, &session).await {
         Ok((response, served)) => {
             let latency_ms = started.elapsed().as_millis() as i64;
@@ -692,6 +965,7 @@ pub async fn messages(
                     cache_read_tokens: response.usage.cache_read_tokens,
                     latency_ms,
                     status: 200,
+                    cache_hit: false,
                 },
                 Some(client_key.id),
                 200,
@@ -699,12 +973,20 @@ pub async fn messages(
             .await;
             log_served(&route.name, &served, &response.usage, latency_ms, 0.0);
 
-            let mut response = Json(anthropic::render_response(
-                &request.model,
-                &random_request_id("msg"),
-                &response,
-            ))
-            .into_response();
+            let payload =
+                anthropic::render_response(&request.model, &random_request_id("msg"), &response);
+            let body = payload.to_string();
+            if let Some(context) = &cache_context {
+                context.store(&state.db, &served.model, &body).await;
+            }
+            let mut response = (
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                body,
+            )
+                .into_response();
+            if cache_context.is_some() {
+                cache_header(&mut response, false);
+            }
             response.headers_mut().extend(remaining.headers());
             Ok(response)
         }
@@ -759,7 +1041,7 @@ fn log_served(route: &str, served: &Served, usage: &Usage, latency_ms: i64, cost
 fn render_openai_stream(
     model: String,
     mut events: EventStream,
-    log: StreamLog,
+    log: Option<StreamLog>,
 ) -> impl futures_util::Stream<Item = Result<Event, Infallible>> {
     let request_id = random_request_id("chatcmpl");
     let created = auth::unix_now();
@@ -847,14 +1129,16 @@ fn render_openai_stream(
                 }
             }
         }
-        log.write(final_usage, status).await;
+        if let Some(log) = log {
+            log.write(final_usage, status).await;
+        }
     }
 }
 
 fn render_anthropic_stream(
     model: String,
     mut events: EventStream,
-    log: StreamLog,
+    log: Option<StreamLog>,
 ) -> impl futures_util::Stream<Item = Result<Event, Infallible>> {
     let request_id = random_request_id("msg");
     async_stream::stream! {
@@ -1032,7 +1316,9 @@ fn render_anthropic_stream(
             cache_read_tokens,
         });
         let status: i64 = if upstream_failed { 502 } else { 200 };
-        log.write(usage, status).await;
+        if let Some(log) = log {
+            log.write(usage, status).await;
+        }
     }
 }
 
@@ -1266,9 +1552,9 @@ mod stream_render_tests {
             started: std::time::Instant::now(),
         };
         let response = if anthropic {
-            Sse::new(render_anthropic_stream("m".to_string(), stream, log)).into_response()
+            Sse::new(render_anthropic_stream("m".to_string(), stream, Some(log))).into_response()
         } else {
-            Sse::new(render_openai_stream("m".to_string(), stream, log)).into_response()
+            Sse::new(render_openai_stream("m".to_string(), stream, Some(log))).into_response()
         };
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let text = String::from_utf8(body.to_vec()).unwrap();
