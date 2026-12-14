@@ -1,6 +1,6 @@
 mod api;
 mod auth;
-mod cache;
+mod clawd;
 mod config;
 mod crypto;
 mod db;
@@ -12,7 +12,7 @@ mod router;
 mod state;
 mod usage;
 
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{get, patch, post};
 use axum::Router;
 
 #[tokio::main]
@@ -27,6 +27,22 @@ async fn main() -> anyhow::Result<()> {
     let addr = format!("{}:{}", config.host, config.port);
     let pool = db::init(&config.database_url).await?;
     let state = state::AppState::new(pool, config)?;
+
+    // `clawd --install|--uninstall`: manage the preconfigured Claude Code
+    // launcher, then exit without starting the server.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("clawd") {
+        match clawd::parse_action(&args[1..]) {
+            Some(clawd::Action::Install) => {
+                clawd::install(&state.db, &state.config.host, state.config.port).await?;
+            }
+            Some(clawd::Action::Uninstall) => clawd::uninstall()?,
+            None => {
+                anyhow::bail!("usage: val-gateway-rs clawd --install|--uninstall");
+            }
+        }
+        return Ok(());
+    }
 
     let app = Router::new()
         .route("/healthz", get(api::health))
@@ -80,7 +96,6 @@ async fn main() -> anyhow::Result<()> {
             "/admin/model-prices",
             get(api::admin::list_model_prices).post(api::admin::set_model_price),
         )
-        .route("/admin/cache", delete(api::admin::purge_cache))
         .route("/admin/ui", get(api::web::dashboard))
         .route(
             "/admin/ui/login",
@@ -133,7 +148,6 @@ async fn main() -> anyhow::Result<()> {
             post(api::web::delete_client_key),
         )
         .route("/admin/ui/prices/set", post(api::web::set_price))
-        .route("/admin/ui/cache/purge", post(api::web::purge_cache))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
