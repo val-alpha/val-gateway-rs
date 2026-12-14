@@ -60,20 +60,71 @@ pub fn shim_dir() -> (PathBuf, bool) {
     }
 }
 
+/// Enabled route aliases visible to clients, with whether any enabled target
+/// on the route accepts image input. `(name, supports_vision)`, sorted by name.
+pub async fn detect_models(pool: &SqlitePool) -> Result<Vec<(String, bool)>> {
+    let rows = sqlx::query_as::<_, (String, bool)>(
+        "SELECT r.name AS name, MAX(t.supports_vision) AS vision \
+         FROM routes r \
+         JOIN route_targets t ON t.route_id = r.id \
+         JOIN providers p ON p.id = t.provider_id AND p.enabled = 1 \
+         WHERE r.enabled = 1 \
+         GROUP BY r.id, r.name \
+         ORDER BY r.name",
+    )
+    .fetch_all(pool)
+    .await
+    .context("detect gateway routes")?;
+    Ok(rows)
+}
+
+/// Model aliases wired into the launcher's Claude Code model picker.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ModelPicks {
+    pub opus: String,
+    pub haiku: String,
+}
+
+/// Maps detected gateway routes onto the Claude Code picker tiers. The opus
+/// tier (also sonnet) prefers a vision-capable route so image input works in
+/// main sessions; the haiku tier prefers a text-only route, mirroring its
+/// background/summary role. Without detection results the built-in defaults
+/// apply.
+pub fn pick_models(rows: &[(String, bool)]) -> ModelPicks {
+    if rows.is_empty() {
+        return ModelPicks {
+            opus: OPUS_MODEL.to_string(),
+            haiku: HAIKU_MODEL.to_string(),
+        };
+    }
+    let opus = rows
+        .iter()
+        .find(|(_, vision)| *vision)
+        .or_else(|| rows.first())
+        .map(|(name, _)| name.clone())
+        .expect("rows checked non-empty");
+    let haiku = rows
+        .iter()
+        .find(|(name, vision)| !*vision && *name != opus)
+        .map(|(name, _)| name.clone())
+        .unwrap_or_else(|| opus.clone());
+    ModelPicks { opus, haiku }
+}
+
 /// settings.json written into the clawd config dir. All endpoint, key and
 /// model-picker wiring lives in the `env` block, which Claude Code applies to
 /// every session started through the launcher. Sessions launched via `clawd`
 /// always run with permissions bypassed; a plain `claude` install is untouched.
-pub fn settings_json(base_url: &str, api_key: &str) -> Value {
+pub fn settings_json(base_url: &str, api_key: &str, opus: &str, haiku: &str) -> Value {
     json!({
         "env": {
             "ANTHROPIC_BASE_URL": base_url,
             "ANTHROPIC_API_KEY": api_key,
-            "ANTHROPIC_MODEL": OPUS_MODEL,
-            "ANTHROPIC_SMALL_FAST_MODEL": HAIKU_MODEL,
-            "ANTHROPIC_DEFAULT_OPUS_MODEL": OPUS_MODEL,
-            "ANTHROPIC_DEFAULT_SONNET_MODEL": OPUS_MODEL,
-            "ANTHROPIC_DEFAULT_HAIKU_MODEL": HAIKU_MODEL,
+            "ANTHROPIC_MODEL": opus,
+            "ANTHROPIC_SMALL_FAST_MODEL": haiku,
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": opus,
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": opus,
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": haiku,
         },
         "permissions": {
             "defaultMode": "bypassPermissions"
@@ -147,9 +198,16 @@ pub async fn install(pool: &SqlitePool, host: &str, port: u16) -> Result<()> {
     let api_key = ensure_client_key(pool).await?;
     let base_url = format!("http://{host}:{port}");
 
+    let picks = pick_models(&detect_models(pool).await?);
     let dir = config_dir();
     std::fs::create_dir_all(&dir).context("create clawd config dir")?;
-    let settings = serde_json::to_string_pretty(&settings_json(&base_url, &api_key))?;
+    let settings = serde_json::to_string_pretty(&settings_json(
+        &base_url,
+        &api_key,
+        &picks.opus,
+        &picks.haiku,
+    ))
+    .context("serialize clawd settings.json")?;
     std::fs::write(dir.join("settings.json"), settings).context("write clawd settings.json")?;
 
     let (bin, fallback) = shim_dir();
@@ -161,7 +219,7 @@ pub async fn install(pool: &SqlitePool, host: &str, port: u16) -> Result<()> {
     println!("  config: {}", dir.join("settings.json").display());
     println!("  shims:  {}", bin.join(CMD_SHIM_NAME).display());
     println!("  endpoint: {base_url}");
-    println!("  models: opus={} haiku={}", OPUS_MODEL, HAIKU_MODEL);
+    println!("  models: opus={} haiku={}", picks.opus, picks.haiku);
     if fallback {
         println!(
             "  note: add '{}' to your PATH to use `clawd` from any folder",
@@ -350,18 +408,53 @@ mod tests {
 
     #[test]
     fn settings_json_wires_endpoint_key_and_model_picker() {
-        let value = settings_json("http://127.0.0.1:8010", "sk-gw-test");
+        let value = settings_json(
+            "http://127.0.0.1:8010",
+            "sk-gw-test",
+            "route-opus",
+            "route-haiku",
+        );
         let env = &value["env"];
         assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8010");
         assert_eq!(env["ANTHROPIC_API_KEY"], "sk-gw-test");
-        assert_eq!(env["ANTHROPIC_MODEL"], OPUS_MODEL);
-        assert_eq!(env["ANTHROPIC_SMALL_FAST_MODEL"], HAIKU_MODEL);
+        assert_eq!(env["ANTHROPIC_MODEL"], "route-opus");
+        assert_eq!(env["ANTHROPIC_SMALL_FAST_MODEL"], "route-haiku");
         // The /model picker maps every built-in tier onto gateway routes.
-        assert_eq!(env["ANTHROPIC_DEFAULT_OPUS_MODEL"], OPUS_MODEL);
-        assert_eq!(env["ANTHROPIC_DEFAULT_SONNET_MODEL"], OPUS_MODEL);
-        assert_eq!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], HAIKU_MODEL);
+        assert_eq!(env["ANTHROPIC_DEFAULT_OPUS_MODEL"], "route-opus");
+        assert_eq!(env["ANTHROPIC_DEFAULT_SONNET_MODEL"], "route-opus");
+        assert_eq!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "route-haiku");
         // clawd sessions skip permission prompts entirely.
         assert_eq!(value["permissions"]["defaultMode"], "bypassPermissions");
+    }
+
+    #[test]
+    fn pick_models_prefers_vision_for_opus_and_text_for_haiku() {
+        let rows = |pairs: &[(&str, bool)]| -> Vec<(String, bool)> {
+            pairs.iter().map(|(n, v)| (n.to_string(), *v)).collect()
+        };
+
+        let picks = pick_models(&rows(&[
+            ("claude-haiku-5-5", false),
+            ("claude-opus-5-5", true),
+            ("nemotron", false),
+        ]));
+        assert_eq!(picks.opus, "claude-opus-5-5");
+        assert_eq!(picks.haiku, "claude-haiku-5-5");
+
+        // No vision-capable route: opus falls back to the first route.
+        let picks = pick_models(&rows(&[("nemotron", false), ("slow-txt", false)]));
+        assert_eq!(picks.opus, "nemotron");
+        assert_eq!(picks.haiku, "slow-txt");
+
+        // Only vision routes: both tiers share one route.
+        let picks = pick_models(&rows(&[("vl-1", true), ("vl-2", true)]));
+        assert_eq!(picks.opus, "vl-1");
+        assert_eq!(picks.haiku, "vl-1");
+
+        // No routes detected: built-in defaults.
+        let picks = pick_models(&[]);
+        assert_eq!(picks.opus, OPUS_MODEL);
+        assert_eq!(picks.haiku, HAIKU_MODEL);
     }
 
     #[test]
