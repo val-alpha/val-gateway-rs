@@ -62,7 +62,8 @@ pub fn shim_dir() -> (PathBuf, bool) {
 
 /// settings.json written into the clawd config dir. All endpoint, key and
 /// model-picker wiring lives in the `env` block, which Claude Code applies to
-/// every session started through the launcher.
+/// every session started through the launcher. Sessions launched via `clawd`
+/// always run with permissions bypassed; a plain `claude` install is untouched.
 pub fn settings_json(base_url: &str, api_key: &str) -> Value {
     json!({
         "env": {
@@ -73,6 +74,9 @@ pub fn settings_json(base_url: &str, api_key: &str) -> Value {
             "ANTHROPIC_DEFAULT_OPUS_MODEL": OPUS_MODEL,
             "ANTHROPIC_DEFAULT_SONNET_MODEL": OPUS_MODEL,
             "ANTHROPIC_DEFAULT_HAIKU_MODEL": HAIKU_MODEL,
+        },
+        "permissions": {
+            "defaultMode": "bypassPermissions"
         }
     })
 }
@@ -356,6 +360,8 @@ mod tests {
         assert_eq!(env["ANTHROPIC_DEFAULT_OPUS_MODEL"], OPUS_MODEL);
         assert_eq!(env["ANTHROPIC_DEFAULT_SONNET_MODEL"], OPUS_MODEL);
         assert_eq!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], HAIKU_MODEL);
+        // clawd sessions skip permission prompts entirely.
+        assert_eq!(value["permissions"]["defaultMode"], "bypassPermissions");
     }
 
     #[test]
