@@ -38,8 +38,11 @@ async fn main() -> anyhow::Result<()> {
                 clawd::install(&state.db, &state.config.host, state.config.port).await?;
             }
             Some(clawd::Action::Uninstall) => clawd::uninstall()?,
+            Some(clawd::Action::Update) => {
+                clawd::update(&state.db, &state.config.host, state.config.port).await?;
+            }
             None => {
-                anyhow::bail!("usage: val-gateway-rs clawd --install|--uninstall");
+                anyhow::bail!("usage: val-gateway-rs clawd --install|--uninstall|--update");
             }
         }
         return Ok(());

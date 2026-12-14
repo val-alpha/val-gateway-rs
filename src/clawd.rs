@@ -8,7 +8,8 @@ use anyhow::{bail, Context, Result};
 use rand::Rng;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::auth::hash_key;
 
@@ -23,15 +24,17 @@ pub const HAIKU_MODEL: &str = "claude-haiku-5-5";
 pub enum Action {
     Install,
     Uninstall,
+    Update,
 }
 
 /// Parses the `clawd` subcommand tail (`--install`, `install`, `--uninstall`,
-/// `uninstall`).
+/// `uninstall`, `--update`, `update`).
 pub fn parse_action(args: &[String]) -> Option<Action> {
     let first = args.first()?;
     match first.as_str() {
         "--install" | "install" => Some(Action::Install),
         "--uninstall" | "uninstall" => Some(Action::Uninstall),
+        "--update" | "update" => Some(Action::Update),
         _ => None,
     }
 }
@@ -186,6 +189,125 @@ pub fn uninstall() -> Result<()> {
     Ok(())
 }
 
+/// Repo root derived from the running executable path
+/// (`<repo>/target/<profile>/val-gateway-rs.exe`).
+fn repo_root() -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("locate current executable")?;
+    let repo = exe
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .context("derive repo root from executable path")?;
+    if !repo.join(".git").exists() {
+        bail!(
+            "not a git checkout (derived repo root: {}). Update manually: \
+             git pull, stop the server, cargo build --release, then restart.",
+            repo.display()
+        );
+    }
+    Ok(repo)
+}
+
+fn run_cmd(dir: &Path, program: &str, args: &[&str]) -> Result<String> {
+    let out = Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .with_context(|| format!("run {program} {}", args.join(" ")))?;
+    if !out.status.success() {
+        bail!(
+            "{program} {} failed:\n{}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Stops every other val-gateway-rs process (the running server) without
+/// touching this process itself.
+fn stop_other_instances() {
+    let script = format!(
+        "Get-Process val-gateway-rs -ErrorAction SilentlyContinue | \
+         Where-Object Id -ne {} | Stop-Process -Force",
+        std::process::id()
+    );
+    let _ = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output();
+}
+
+#[cfg(windows)]
+fn start_server_detached(bin: &Path, repo: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP: survives this process
+    // exiting and does not steal the caller's console.
+    const FLAGS: u32 = 0x0000_0008 | 0x0000_0200;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(repo.join("server.log"))
+        .context("open server.log")?;
+    Command::new(bin)
+        .current_dir(repo)
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .creation_flags(FLAGS)
+        .spawn()
+        .context("start updated server")?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn start_server_detached(bin: &Path, repo: &Path) -> Result<()> {
+    use std::process::Stdio;
+    Command::new(bin)
+        .current_dir(repo)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start updated server")?;
+    Ok(())
+}
+
+/// `clawd --update`: git pull, rebuild, refresh the launcher install and
+/// restart the gateway server.
+pub async fn update(pool: &SqlitePool, host: &str, port: u16) -> Result<()> {
+    let repo = repo_root()?;
+    let exe = std::env::current_exe()?;
+    let bin = repo
+        .join("target")
+        .join("release")
+        .join("val-gateway-rs.exe");
+
+    let pulled = run_cmd(&repo, "git", &["pull"])?;
+    println!("git pull: {pulled}");
+
+    stop_other_instances();
+
+    // Windows cannot overwrite a running exe, but it can be renamed: move the
+    // running image aside so cargo can write the new binary at the same path.
+    if exe == bin {
+        let old = repo
+            .join("target")
+            .join("release")
+            .join("val-gateway-rs.exe.old");
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(&bin, &old).context("move running binary aside")?;
+    }
+    run_cmd(&repo, "cargo", &["build", "--release"])?;
+    println!("cargo build --release: ok");
+
+    install(pool, host, port).await?;
+
+    start_server_detached(&bin, &repo)?;
+    println!("server restarted on http://{host}:{port} (log: server.log)");
+
+    let _ = std::fs::remove_file(repo.join("target/release/val-gateway-rs.exe.old"));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,10 +327,18 @@ mod tests {
         assert!(matches!(
             parse_action(&args("--uninstall")),
             Some(Action::Uninstall)
-        ),);
+        ));
         assert!(matches!(
             parse_action(&args("uninstall")),
             Some(Action::Uninstall)
+        ));
+        assert!(matches!(
+            parse_action(&args("--update")),
+            Some(Action::Update)
+        ));
+        assert!(matches!(
+            parse_action(&args("update")),
+            Some(Action::Update)
         ));
         assert!(parse_action(&args("--bogus")).is_none());
         assert!(parse_action(&[]).is_none());
