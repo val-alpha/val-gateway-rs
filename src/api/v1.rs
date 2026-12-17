@@ -1158,6 +1158,11 @@ fn render_anthropic_stream(
         let mut next_index: u64 = 0;
         let mut thinking_index: Option<u64> = None;
         let mut text_index: Option<u64> = None;
+        // Anthropic clients assume thinking blocks precede text and tool_use.
+        // Some upstreams emit reasoning after the answer text; re-emitting it
+        // would end the message on a trailing thinking block (empty -p output,
+        // answers that vanish in the UI), so late reasoning is dropped here.
+        let mut output_started = false;
         let mut saw_tool_calls = false;
         // (tool_index, block_index, id, name, buffered argument fragments)
         let mut tool_blocks: Vec<(usize, Option<u64>, String, String, String)> = Vec::new();
@@ -1171,6 +1176,9 @@ fn render_anthropic_stream(
         while let Some(item) = events.next().await {
             match item {
                 Ok(CanonicalEvent::Reasoning { content }) => {
+                    if output_started {
+                        continue;
+                    }
                     if thinking_index.is_none() {
                         yield event("content_block_start", json!({
                             "type": "content_block_start", "index": next_index,
@@ -1197,6 +1205,7 @@ fn render_anthropic_stream(
                         }));
                         text_index = Some(next_index);
                         next_index += 1;
+                        output_started = true;
                     }
                     yield event("content_block_delta", json!({
                         "type": "content_block_delta", "index": text_index.unwrap(),
@@ -1242,6 +1251,7 @@ fn render_anthropic_stream(
                         }));
                         entry.1 = Some(next_index);
                         next_index += 1;
+                        output_started = true;
                         saw_tool_calls = true;
                     }
                     if let Some(block) = entry.1 {
@@ -1644,6 +1654,66 @@ mod stream_render_tests {
             })
             .collect();
         assert_eq!(stops, vec![0, 1]);
+    }
+
+    #[tokio::test]
+    async fn anthropic_stream_drops_reasoning_after_text() {
+        // Regression: upstreams that emit a thinking delta after the answer
+        // text must not end the message on a trailing thinking block.
+        let events: Vec<Result<CanonicalEvent, crate::providers::ProviderError>> = vec![
+            Ok(CanonicalEvent::Reasoning {
+                content: "early".to_string(),
+            }),
+            Ok(CanonicalEvent::Delta {
+                content: "answer".to_string(),
+            }),
+            Ok(CanonicalEvent::Reasoning {
+                content: "late leak".to_string(),
+            }),
+            Ok(CanonicalEvent::Finish {
+                finish_reason: "stop".to_string(),
+                usage: Some(Usage {
+                    prompt_tokens: 5,
+                    completion_tokens: 3,
+                    cache_read_tokens: 0,
+                }),
+                logprobs: None,
+            }),
+        ];
+        let lines = sse_lines(Box::pin(futures_util::stream::iter(events)), true).await;
+
+        let block_starts: Vec<String> = lines
+            .iter()
+            .filter_map(|(_, data)| {
+                let block = &data["content_block"];
+                if block.is_object() {
+                    Some(block["type"].as_str().unwrap().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            block_starts,
+            vec!["thinking".to_string(), "text".to_string()],
+            "no block may open after the text block"
+        );
+
+        let late: Vec<&Value> = lines
+            .iter()
+            .filter_map(|(_, data)| {
+                let delta = &data["delta"];
+                if delta["type"] == "thinking_delta" && delta["thinking"] == "late leak" {
+                    Some(&data["delta"])
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            late.is_empty(),
+            "reasoning after text must be dropped, got {late:?}"
+        );
     }
 
     fn tool_call_events() -> EventStream {

@@ -79,6 +79,12 @@ pub fn parse_request(body: &Value) -> Result<ChatRequest, ApiError> {
         }),
         top_p: body["top_p"].as_f64(),
         top_k: body["top_k"].as_u64().map(|k| k as u32),
+        // Effort and other output shaping travel in output_config; dropping
+        // it here silently voids the client's /effort setting.
+        output_config: body
+            .get("output_config")
+            .and_then(|v| v.as_object())
+            .map(|_| body["output_config"].clone()),
     })
 }
 
@@ -654,5 +660,31 @@ mod tests {
         assert_eq!(rendered["content"][1]["id"], "call_1");
         assert_eq!(rendered["content"][1]["name"], "get_weather");
         assert_eq!(rendered["content"][1]["input"]["city"], "Jayapura");
+    }
+
+    #[test]
+    fn parses_output_config_effort() {
+        let body = json!({
+            "model": "m",
+            "max_tokens": 10,
+            "output_config": {"effort": "high"},
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let request = parse_request(&body).unwrap();
+        let config = request
+            .output_config
+            .expect("output_config must be preserved");
+        assert_eq!(config["effort"], "high");
+    }
+
+    #[test]
+    fn parses_output_config_absent_as_none() {
+        let body = json!({
+            "model": "m",
+            "max_tokens": 10,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let request = parse_request(&body).unwrap();
+        assert!(request.output_config.is_none());
     }
 }

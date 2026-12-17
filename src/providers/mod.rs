@@ -90,7 +90,7 @@ pub struct ChatMessage {
 }
 
 /// Canonical chat request used internally by the router and adapters.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
@@ -125,6 +125,11 @@ pub struct ChatRequest {
     /// have no such field, so the adapter omits it there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_k: Option<u32>,
+    /// Anthropic `output_config` object (carries `effort`). Parsed verbatim
+    /// from /v1/messages; the anthropic adapter re-emits it as-is and the
+    /// openai_compat adapter maps its `effort` level to `reasoning_effort`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_config: Option<Value>,
 }
 
 impl ChatRequest {

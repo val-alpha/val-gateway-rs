@@ -293,6 +293,7 @@ mod tests {
             stop: Some(serde_json::json!(["SELESAI"])),
             top_p: Some(0.9),
             top_k: Some(40),
+            ..Default::default()
         };
         let body = build_body(&request);
         assert_eq!(body["generationConfig"]["topP"], 0.9);
@@ -352,6 +353,7 @@ mod tests {
             extra: serde_json::Map::new(),
             tools: Vec::new(),
             tool_choice: None,
+            ..Default::default()
         }
     }
 

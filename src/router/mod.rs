@@ -249,6 +249,7 @@ mod tests {
             extra: serde_json::Map::new(),
             tools: Vec::new(),
             tool_choice: None,
+            ..Default::default()
         }
     }
 

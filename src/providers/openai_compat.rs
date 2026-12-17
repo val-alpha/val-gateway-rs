@@ -108,6 +108,17 @@ pub fn build_body(request: &ChatRequest, stream: bool) -> Value {
     if let Some(choice) = &request.tool_choice {
         object.insert("tool_choice".to_string(), choice.clone());
     }
+    // Anthropic clients send effort as output_config.effort; OpenAI-shaped
+    // upstreams expect the same level under `reasoning_effort`. Other
+    // output_config keys are Anthropic-specific and dropped here.
+    if let Some(effort) = request
+        .output_config
+        .as_ref()
+        .and_then(|c| c.get("effort"))
+        .and_then(|e| e.as_str())
+    {
+        object.insert("reasoning_effort".to_string(), json!(effort));
+    }
     // Streaming upstreams omit usage unless explicitly asked (OpenAI wire
     // format), which would leave stream request logs without token counts.
     // A client-provided stream_options in extra wins, as for every extra
@@ -343,6 +354,7 @@ mod tests {
             extra,
             tools: Vec::new(),
             tool_choice: None,
+            ..Default::default()
         }
     }
 
@@ -441,6 +453,7 @@ mod tests {
             extra: serde_json::Map::new(),
             tools: Vec::new(),
             tool_choice: None,
+            ..Default::default()
         };
         request.extra.insert(
             "chat_template_kwargs".to_string(),
@@ -478,6 +491,7 @@ mod tests {
             extra: serde_json::Map::new(),
             tools: Vec::new(),
             tool_choice: None,
+            ..Default::default()
         };
 
         let body = build_body(&request, true);
@@ -522,6 +536,7 @@ mod tests {
             extra: serde_json::Map::new(),
             tools: Vec::new(),
             tool_choice: None,
+            ..Default::default()
         };
 
         let body = build_body(&request, false);
@@ -680,6 +695,7 @@ mod tests {
                 "function": {"name": "get_weather", "parameters": {"type": "object"}}
             })],
             tool_choice: Some(json!("auto")),
+            ..Default::default()
         };
         let body = build_body(&request, false);
         assert_eq!(body["tools"].as_array().unwrap().len(), 1);
@@ -738,6 +754,7 @@ mod tests {
             stop: Some(json!(["SELESAI", "STOP"])),
             top_p: Some(0.9),
             top_k: Some(40),
+            ..Default::default()
         };
         let body = build_body(&request, false);
         assert_eq!(body["stop"], json!(["SELESAI", "STOP"]));
@@ -825,5 +842,22 @@ mod tests {
             .position(|e| matches!(e, CanonicalEvent::Finish { .. }))
             .unwrap();
         assert!(first_fragment < finish_pos);
+    }
+
+    #[test]
+    fn build_body_maps_output_config_effort_to_reasoning_effort() {
+        let mut request = sample_request(true, Default::default());
+        request.output_config = Some(json!({"effort": "high"}));
+        let body = build_body(&request, true);
+        assert_eq!(body["reasoning_effort"], "high");
+        // The Anthropic-shaped container itself must not leak to an
+        // OpenAI-shaped upstream.
+        assert!(body.get("output_config").is_none());
+    }
+
+    #[test]
+    fn build_body_without_output_config_has_no_reasoning_effort() {
+        let body = build_body(&sample_request(true, Default::default()), true);
+        assert!(body.get("reasoning_effort").is_none());
     }
 }

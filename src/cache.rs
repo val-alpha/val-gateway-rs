@@ -158,6 +158,7 @@ mod tests {
             stop: None,
             top_p: None,
             top_k: None,
+            ..Default::default()
         }
     }
 

@@ -156,6 +156,10 @@ pub fn build_body(request: &ChatRequest, stream: bool) -> Value {
     if let Some(top_k) = request.top_k {
         body["top_k"] = json!(top_k);
     }
+    // Anthropic upstreams receive the client's output_config (effort) as-is.
+    if let Some(output_config) = &request.output_config {
+        body["output_config"] = output_config.clone();
+    }
     body
 }
 
@@ -336,6 +340,7 @@ mod tests {
             stop: Some(serde_json::json!(["SELESAI"])),
             top_p: Some(0.9),
             top_k: Some(40),
+            ..Default::default()
         };
         let body = build_body(&request, false);
         assert_eq!(body["stop_sequences"], serde_json::json!(["SELESAI"]));
@@ -376,6 +381,7 @@ mod tests {
             extra: serde_json::Map::new(),
             tools: Vec::new(),
             tool_choice: None,
+            ..Default::default()
         }
     }
 
@@ -484,6 +490,7 @@ mod tests {
             extra: serde_json::Map::new(),
             tools: Vec::new(),
             tool_choice: None,
+            ..Default::default()
         };
 
         let body = build_body(&request, false);
@@ -517,6 +524,7 @@ mod tests {
             extra: serde_json::Map::new(),
             tools: Vec::new(),
             tool_choice: None,
+            ..Default::default()
         };
         let body = build_body(&request, false);
         assert_eq!(body["messages"][0]["content"], "hi");
@@ -592,5 +600,20 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, CanonicalEvent::Delta { content } if content == "Hi")));
+    }
+
+    #[test]
+    fn build_body_emits_output_config_verbatim() {
+        let mut request = request();
+        request.output_config = Some(json!({"effort": "high"}));
+        let body = build_body(&request, false);
+        assert_eq!(body["output_config"]["effort"], "high");
+    }
+
+    #[test]
+    fn build_body_without_output_config_omits_the_field() {
+        let request = request();
+        let body = build_body(&request, false);
+        assert!(body.get("output_config").is_none());
     }
 }
