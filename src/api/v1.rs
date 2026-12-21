@@ -1024,7 +1024,7 @@ pub async fn list_models(
             json!({
                 "id": row.get::<String, _>("name"),
                 "object": "model",
-                "owned_by": "val-gateway",
+                "owned_by": "Val Lab",
             })
         })
         .collect();
