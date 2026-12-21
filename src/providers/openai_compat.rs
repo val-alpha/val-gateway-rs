@@ -9,16 +9,20 @@ use super::{CanonicalEvent, ChatRequest, ChatResponse, ProviderError, ToolCall, 
 /// Calls an OpenAI-compatible upstream (`POST {base_url}/chat/completions`, non-streaming).
 pub async fn chat(
     http: &reqwest::Client,
+    relay_pool: Option<&str>,
     base_url: &str,
     api_key: &str,
     request: &ChatRequest,
+    attempt: usize,
 ) -> Result<ChatResponse, ProviderError> {
-    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let call = super::upstream_call(relay_pool, base_url, "/chat/completions", attempt);
     let body = build_body(request, false);
 
-    let response = http
-        .post(&url)
-        .bearer_auth(api_key)
+    let request = super::apply_relay_headers(
+        http.post(&call.url).bearer_auth(api_key),
+        &call.relay_headers,
+    );
+    let response = request
         .json(&body)
         .send()
         .await
@@ -188,17 +192,21 @@ pub fn parse_response(text: &str) -> Result<ChatResponse, ProviderError> {
 /// request, which is how client disconnects propagate (D14a).
 pub async fn chat_stream(
     http: &reqwest::Client,
+    relay_pool: Option<&str>,
     base_url: &str,
     api_key: &str,
     request: &ChatRequest,
+    attempt: usize,
 ) -> Result<Pin<Box<dyn Stream<Item = Result<CanonicalEvent, ProviderError>> + Send>>, ProviderError>
 {
-    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let call = super::upstream_call(relay_pool, base_url, "/chat/completions", attempt);
     let body = build_body(request, true);
 
-    let response = http
-        .post(&url)
-        .bearer_auth(api_key)
+    let request = super::apply_relay_headers(
+        http.post(&call.url).bearer_auth(api_key),
+        &call.relay_headers,
+    );
+    let response = request
         .json(&body)
         .send()
         .await

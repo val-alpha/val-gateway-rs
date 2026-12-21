@@ -307,6 +307,8 @@ async fn execute_non_stream(
             &target.base_url,
             &api_key,
             &upstream_request,
+            target.relay_pool.as_deref(),
+            attempt_index,
         )
         .await
         {
@@ -388,6 +390,8 @@ async fn open_stream(
             &target.base_url,
             &api_key,
             &upstream_request,
+            target.relay_pool.as_deref(),
+            attempt_index,
         )
         .await
         .map_err(|error| {

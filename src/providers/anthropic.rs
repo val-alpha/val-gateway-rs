@@ -12,15 +12,20 @@ const DEFAULT_MAX_TOKENS: u32 = 4096;
 /// the API root, e.g. `https://api.anthropic.com`.
 pub async fn chat(
     http: &reqwest::Client,
+    relay_pool: Option<&str>,
     base_url: &str,
     api_key: &str,
     request: &ChatRequest,
+    attempt: usize,
 ) -> Result<ChatResponse, ProviderError> {
-    let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
-    let response = http
-        .post(&url)
-        .header("x-api-key", api_key)
-        .header("anthropic-version", "2023-06-01")
+    let call = super::upstream_call(relay_pool, base_url, "/v1/messages", attempt);
+    let builder = super::apply_relay_headers(
+        http.post(&call.url)
+            .header("x-api-key", api_key)
+            .header("anthropic-version", "2023-06-01"),
+        &call.relay_headers,
+    );
+    let response = builder
         .json(&build_body(request, false))
         .send()
         .await
@@ -44,16 +49,21 @@ pub async fn chat(
 /// Dropping the returned stream drops the upstream request.
 pub async fn chat_stream(
     http: &reqwest::Client,
+    relay_pool: Option<&str>,
     base_url: &str,
     api_key: &str,
     request: &ChatRequest,
+    attempt: usize,
 ) -> Result<Pin<Box<dyn Stream<Item = Result<CanonicalEvent, ProviderError>> + Send>>, ProviderError>
 {
-    let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
-    let response = http
-        .post(&url)
-        .header("x-api-key", api_key)
-        .header("anthropic-version", "2023-06-01")
+    let call = super::upstream_call(relay_pool, base_url, "/v1/messages", attempt);
+    let builder = super::apply_relay_headers(
+        http.post(&call.url)
+            .header("x-api-key", api_key)
+            .header("anthropic-version", "2023-06-01"),
+        &call.relay_headers,
+    );
+    let response = builder
         .json(&build_body(request, true))
         .send()
         .await

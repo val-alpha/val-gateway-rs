@@ -21,6 +21,10 @@ pub struct Target {
     pub weight: i64,
     /// Upstream model accepts image input (vision).
     pub supports_vision: bool,
+    /// Optional JSON array of relay base URLs. When set, upstream calls are
+    /// forwarded through a relay (`x-relay-target` / `x-relay-path` headers),
+    /// rotating across the pool per failover attempt.
+    pub relay_pool: Option<String>,
 }
 
 impl Target {
@@ -150,7 +154,7 @@ pub async fn resolve(pool: &SqlitePool, alias: &str) -> Result<Option<ResolvedRo
 
     let targets = sqlx::query_as::<_, TargetRow>(
         "SELECT p.id AS provider_id, p.name AS provider_name, p.adapter_type, p.base_url, p.rotation, \
-                rt.upstream_model, rt.priority, rt.weight, rt.supports_vision \
+                rt.upstream_model, rt.priority, rt.weight, rt.supports_vision, p.relay_pool \
          FROM route_targets rt \
          JOIN providers p ON p.id = rt.provider_id \
          WHERE rt.route_id = ? AND p.enabled = 1 \
@@ -171,6 +175,7 @@ pub async fn resolve(pool: &SqlitePool, alias: &str) -> Result<Option<ResolvedRo
         priority: row.priority,
         weight: row.weight,
         supports_vision: row.supports_vision,
+        relay_pool: row.relay_pool,
     })
     .collect();
 
@@ -195,6 +200,7 @@ struct TargetRow {
     priority: i64,
     weight: i64,
     supports_vision: bool,
+    relay_pool: Option<String>,
 }
 
 #[cfg(test)]
@@ -212,6 +218,7 @@ mod tests {
             priority,
             weight,
             supports_vision: false,
+            relay_pool: None,
         }
     }
 

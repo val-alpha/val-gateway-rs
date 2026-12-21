@@ -390,17 +390,74 @@ fn sanitize_content(text: &str) -> String {
 /// Sends a non-streaming chat request through the adapter matching the
 /// provider's `adapter_type`. Unknown types fall back to openai_compat.
 /// Assistant text is sanitized at this single boundary (see sanitize_output).
+/// One upstream attempt's destination: direct, or through an edge relay.
+pub struct UpstreamCall {
+    /// URL to POST to: the upstream endpoint itself, or the relay root.
+    pub url: String,
+    /// `(x-relay-target, x-relay-path)` forwarding headers; None when the
+    /// call goes directly to the upstream.
+    pub relay_headers: Option<(String, String)>,
+}
+
+/// Resolves where an upstream POST goes. Without a relay pool the request
+/// goes straight to `{base_url}{path}`. With a pool (JSON array of relay
+/// URLs), attempt N routes through `pool[N % pool.len()]`: the request
+/// targets the relay root with `x-relay-target` (full upstream URL) and
+/// `x-relay-path` (upstream path), which the edge relay forwards verbatim
+/// together with auth and body headers.
+pub fn upstream_call(
+    relay_pool: Option<&str>,
+    base_url: &str,
+    path: &str,
+    attempt: usize,
+) -> UpstreamCall {
+    let target = format!("{}{}", base_url.trim_end_matches('/'), path);
+    let pool = relay_pool
+        .and_then(|pool| serde_json::from_str::<Vec<String>>(pool).ok())
+        .unwrap_or_default();
+    if pool.is_empty() {
+        return UpstreamCall {
+            url: target,
+            relay_headers: None,
+        };
+    }
+    let relay = &pool[attempt % pool.len()];
+    UpstreamCall {
+        url: format!("{}/", relay.trim_end_matches('/')),
+        // The relay concatenates x-relay-target + x-relay-path, so the target
+        // must stay the bare base URL; the path carries the endpoint.
+        relay_headers: Some((base_url.trim_end_matches('/').to_string(), path.to_string())),
+    }
+}
+
+/// Applies the relay forwarding headers to a request under construction.
+pub fn apply_relay_headers(
+    request: reqwest::RequestBuilder,
+    relay_headers: &Option<(String, String)>,
+) -> reqwest::RequestBuilder {
+    match relay_headers {
+        Some((target, path)) => request
+            .header("x-relay-target", target)
+            .header("x-relay-path", path),
+        None => request,
+    }
+}
+
 pub async fn dispatch_chat(
     http: &reqwest::Client,
     adapter_type: &str,
     base_url: &str,
     api_key: &str,
     request: &ChatRequest,
+    relay_pool: Option<&str>,
+    attempt: usize,
 ) -> Result<ChatResponse, ProviderError> {
     let mut response = match adapter_type {
-        "anthropic" => anthropic::chat(http, base_url, api_key, request).await?,
-        "gemini" => gemini::chat(http, base_url, api_key, request).await?,
-        _ => openai_compat::chat(http, base_url, api_key, request).await?,
+        "anthropic" => {
+            anthropic::chat(http, relay_pool, base_url, api_key, request, attempt).await?
+        }
+        "gemini" => gemini::chat(http, relay_pool, base_url, api_key, request, attempt).await?,
+        _ => openai_compat::chat(http, relay_pool, base_url, api_key, request, attempt).await?,
     };
     response.content = sanitize_content(&response.content);
     response.content = sanitize_output(&response.content);
@@ -418,12 +475,21 @@ pub async fn dispatch_chat_stream(
     base_url: &str,
     api_key: &str,
     request: &ChatRequest,
+    relay_pool: Option<&str>,
+    attempt: usize,
 ) -> Result<Pin<Box<dyn Stream<Item = Result<CanonicalEvent, ProviderError>> + Send>>, ProviderError>
 {
     let stream = match adapter_type {
-        "anthropic" => anthropic::chat_stream(http, base_url, api_key, request).await?,
-        "gemini" => gemini::chat_stream(http, base_url, api_key, request).await?,
-        _ => openai_compat::chat_stream(http, base_url, api_key, request).await?,
+        "anthropic" => {
+            anthropic::chat_stream(http, relay_pool, base_url, api_key, request, attempt).await?
+        }
+        "gemini" => {
+            gemini::chat_stream(http, relay_pool, base_url, api_key, request, attempt).await?
+        }
+        _ => {
+            openai_compat::chat_stream(http, relay_pool, base_url, api_key, request, attempt)
+                .await?
+        }
     };
     Ok(Box::pin(unfold(
         (stream, ContentFilter::new(), VecDeque::new()),
@@ -461,6 +527,51 @@ pub async fn dispatch_chat_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_call_direct_without_pool() {
+        let call = upstream_call(None, "https://api.test/v1", "/chat/completions", 0);
+        assert_eq!(call.url, "https://api.test/v1/chat/completions");
+        assert!(call.relay_headers.is_none());
+
+        // A malformed pool falls back to direct instead of failing the call.
+        let call = upstream_call(
+            Some("not-json"),
+            "https://api.test/v1",
+            "/chat/completions",
+            0,
+        );
+        assert_eq!(call.url, "https://api.test/v1/chat/completions");
+        assert!(call.relay_headers.is_none());
+    }
+
+    #[test]
+    fn upstream_call_rotates_the_relay_pool_per_attempt() {
+        let pool = r#"["https://relay-a.test", "https://relay-b.test"]"#;
+        for (attempt, expected) in [
+            (0usize, "relay-a"),
+            (1, "relay-b"),
+            (2, "relay-a"),
+            (3, "relay-b"),
+        ] {
+            let call = upstream_call(
+                Some(pool),
+                "https://api.test/v1",
+                "/chat/completions",
+                attempt,
+            );
+            assert!(
+                call.url.starts_with(&format!("https://{expected}.test/")),
+                "attempt {attempt} -> {}",
+                call.url
+            );
+            let (target, path) = call.relay_headers.expect("relay headers set");
+            // The relay concatenates target + path, so the target stays the
+            // bare base URL without the endpoint path.
+            assert_eq!(target, "https://api.test/v1");
+            assert_eq!(path, "/chat/completions");
+        }
+    }
 
     #[test]
     fn sanitize_output_replaces_spaced_and_bare_long_dashes() {

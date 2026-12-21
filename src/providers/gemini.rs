@@ -10,18 +10,23 @@ use super::{CanonicalEvent, ChatRequest, ChatResponse, ProviderError, Usage};
 /// point to the API root, e.g. `https://generativelanguage.googleapis.com/v1beta`.
 pub async fn chat(
     http: &reqwest::Client,
+    relay_pool: Option<&str>,
     base_url: &str,
     api_key: &str,
     request: &ChatRequest,
+    attempt: usize,
 ) -> Result<ChatResponse, ProviderError> {
-    let url = format!(
-        "{}/models/{}:generateContent",
-        base_url.trim_end_matches('/'),
-        request.model
+    let call = super::upstream_call(
+        relay_pool,
+        base_url,
+        &format!("/models/{}:generateContent", request.model),
+        attempt,
     );
-    let response = http
-        .post(&url)
-        .header("x-goog-api-key", api_key)
+    let builder = super::apply_relay_headers(
+        http.post(&call.url).header("x-goog-api-key", api_key),
+        &call.relay_headers,
+    );
+    let response = builder
         .json(&build_body(request))
         .send()
         .await
@@ -44,19 +49,24 @@ pub async fn chat(
 /// Opens a Gemini `streamGenerateContent` SSE call and returns canonical events.
 pub async fn chat_stream(
     http: &reqwest::Client,
+    relay_pool: Option<&str>,
     base_url: &str,
     api_key: &str,
     request: &ChatRequest,
+    attempt: usize,
 ) -> Result<Pin<Box<dyn Stream<Item = Result<CanonicalEvent, ProviderError>> + Send>>, ProviderError>
 {
-    let url = format!(
-        "{}/models/{}:streamGenerateContent?alt=sse",
-        base_url.trim_end_matches('/'),
-        request.model
+    let call = super::upstream_call(
+        relay_pool,
+        base_url,
+        &format!("/models/{}:streamGenerateContent?alt=sse", request.model),
+        attempt,
     );
-    let response = http
-        .post(&url)
-        .header("x-goog-api-key", api_key)
+    let builder = super::apply_relay_headers(
+        http.post(&call.url).header("x-goog-api-key", api_key),
+        &call.relay_headers,
+    );
+    let response = builder
         .json(&build_body(request))
         .send()
         .await

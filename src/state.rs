@@ -18,10 +18,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(db: SqlitePool, config: Config) -> anyhow::Result<Arc<Self>> {
-        let http = build_http_client(
-            config.connect_timeout_secs,
-            config.read_timeout_secs,
-        )?;
+        let http = build_http_client(config.connect_timeout_secs, config.read_timeout_secs)?;
         let pool = KeyPool::new(db.clone());
         Ok(Arc::new(Self {
             db,
@@ -76,8 +73,7 @@ mod tests {
             }
         });
 
-        let client =
-            build_http_client(5, 3).expect("client builds with idle read timeout");
+        let client = build_http_client(5, 3).expect("client builds with idle read timeout");
         let body = client
             .get(format!("http://{addr}/"))
             .send()

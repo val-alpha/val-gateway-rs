@@ -58,6 +58,43 @@ fn optional_string(body: &Value, field: &str) -> Result<Option<String>, ApiError
     }
 }
 
+/// Normalizes the `relay_pool` request field into the stored JSON text form:
+/// a JSON array of relay base URLs. Absent keeps the caller-provided default
+/// (None on create; on update the caller passes the current value to keep).
+/// An explicit `null` clears it (returns `Some(None)`). Entries are trimmed
+/// and empty ones dropped; an empty array also clears.
+fn relay_pool_json(body: &Value) -> Result<Option<Option<String>>, ApiError> {
+    match &body["relay_pool"] {
+        Value::Null => Ok(None),
+        Value::Array(items) => {
+            let mut urls: Vec<String> = Vec::new();
+            for item in items {
+                match item.as_str() {
+                    Some(url) => {
+                        let trimmed = url.trim().to_string();
+                        if !trimmed.is_empty() {
+                            urls.push(trimmed);
+                        }
+                    }
+                    None => {
+                        return Err(ApiError::bad_request("relay_pool entries must be strings"))
+                    }
+                }
+            }
+            if urls.is_empty() {
+                Ok(Some(None))
+            } else {
+                Ok(Some(Some(serde_json::to_string(&urls).map_err(|_| {
+                    ApiError::internal("serialize relay_pool failed")
+                })?)))
+            }
+        }
+        _ => Err(ApiError::bad_request(
+            "relay_pool must be an array of relay URLs or null",
+        )),
+    }
+}
+
 /// True when the field is explicitly present as JSON null in the request
 /// body. Absent and null are different for PATCH: absent (or null to the
 /// optional_* helpers) keeps the stored value, while an explicit null on a
@@ -176,14 +213,16 @@ pub async fn create_provider(
         &ROTATIONS,
         "rotation",
     )?;
+    let relay_pool = relay_pool_json(&body)?;
 
     let result = sqlx::query(
-        "INSERT INTO providers (name, adapter_type, base_url, rotation) VALUES (?, ?, ?, ?)",
+        "INSERT INTO providers (name, adapter_type, base_url, rotation, relay_pool) VALUES (?, ?, ?, ?, ?)",
     )
     .bind(name)
     .bind(adapter_type)
     .bind(base_url)
     .bind(rotation)
+    .bind(relay_pool)
     .execute(&state.db)
     .await
     .map_err(|e| {
@@ -209,7 +248,7 @@ pub async fn update_provider(
     require_admin(&state, &headers)?;
 
     let row = sqlx::query(
-        "SELECT name, adapter_type, base_url, rotation, enabled FROM providers WHERE id = ?",
+        "SELECT name, adapter_type, base_url, rotation, enabled, relay_pool FROM providers WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(&state.db)
@@ -222,6 +261,7 @@ pub async fn update_provider(
     let mut base_url: String = row.get("base_url");
     let mut rotation: String = row.get("rotation");
     let mut enabled: i64 = row.get("enabled");
+    let mut relay_pool: Option<String> = row.get("relay_pool");
 
     if let Some(value) = optional_string(&body, "name")? {
         name = value;
@@ -238,13 +278,17 @@ pub async fn update_provider(
     if let Some(value) = optional_bool(&body, "enabled")? {
         enabled = value as i64;
     }
+    if let Some(value) = relay_pool_json(&body)? {
+        relay_pool = value;
+    }
 
-    sqlx::query("UPDATE providers SET name = ?, adapter_type = ?, base_url = ?, rotation = ?, enabled = ? WHERE id = ?")
+    sqlx::query("UPDATE providers SET name = ?, adapter_type = ?, base_url = ?, rotation = ?, enabled = ?, relay_pool = ? WHERE id = ?")
         .bind(&name)
         .bind(&adapter_type)
         .bind(&base_url)
         .bind(&rotation)
         .bind(enabled)
+        .bind(&relay_pool)
         .bind(id)
         .execute(&state.db)
         .await
