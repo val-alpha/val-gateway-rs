@@ -682,6 +682,7 @@ pub async fn chat_completions(
     }
     let session = session_id(&headers, &request);
     route.apply_system_prompt(&mut request);
+    route.apply_default_extra(&mut request);
 
     let remaining = match limits::enforce_limits(&state, &client_key, Some(&route.name)).await {
         Ok(remaining) => remaining,
@@ -873,6 +874,7 @@ pub async fn messages(
         )));
     }
     route.apply_system_prompt(&mut request);
+    route.apply_default_extra(&mut request);
 
     let remaining = match limits::enforce_limits(&state, &client_key, Some(&route.name)).await {
         Ok(remaining) => remaining,

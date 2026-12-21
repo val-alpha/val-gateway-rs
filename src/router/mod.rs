@@ -63,6 +63,9 @@ pub struct ResolvedRoute {
     pub jev_mode: Option<crate::jev::JevMode>,
     /// Jev switch threshold in (0, 1]; 0 means the default (0.8).
     pub jev_confidence: f64,
+    /// Default provider-specific extra fields (JSON object) merged into every
+    /// request of this route. Client-provided fields always win.
+    pub default_extra: Option<serde_json::Map<String, serde_json::Value>>,
     pub targets: Vec<Target>,
 }
 
@@ -94,6 +97,20 @@ impl ResolvedRoute {
             }
         }
         ordered
+    }
+
+    /// Merges the route's default extra fields into the request before
+    /// dispatch. Client-provided fields always win over route defaults, so a
+    /// client can override or suppress any default per request.
+    pub fn apply_default_extra(&self, request: &mut ChatRequest) {
+        if let Some(defaults) = &self.default_extra {
+            for (key, value) in defaults {
+                request
+                    .extra
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
+            }
+        }
     }
 
     /// Applies the route's system prompt to the canonical request (D7).
@@ -140,7 +157,7 @@ impl ResolvedRoute {
 pub async fn resolve(pool: &SqlitePool, alias: &str) -> Result<Option<ResolvedRoute>, ApiError> {
     let route = sqlx::query(
         "SELECT id, name, system_prompt, system_prompt_mode, COALESCE(cache_ttl_seconds, 0) AS cache_ttl_seconds, \
-                jev_mode, COALESCE(jev_confidence, 0.0) AS jev_confidence \
+                jev_mode, COALESCE(jev_confidence, 0.0) AS jev_confidence, default_extra \
          FROM routes WHERE name = ? AND enabled = 1",
     )
     .bind(alias)
@@ -194,6 +211,10 @@ pub async fn resolve(pool: &SqlitePool, alias: &str) -> Result<Option<ResolvedRo
             .get::<Option<String>, _>("jev_mode")
             .and_then(|mode| crate::jev::JevMode::parse(&mode)),
         jev_confidence: route.get("jev_confidence"),
+        default_extra: route
+            .get::<Option<String>, _>("default_extra")
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|value| value.as_object().cloned()),
         targets,
     }))
 }
@@ -240,6 +261,7 @@ mod tests {
             cache_ttl_seconds: 0,
             jev_mode: None,
             jev_confidence: 0.0,
+            default_extra: None,
             targets: vec![],
         }
     }
@@ -371,5 +393,36 @@ mod tests {
         let mut vision = target(2, 1, 1);
         vision.supports_vision = true;
         assert_eq!(vision.rejection_reason(&with_image), None);
+    }
+
+    #[test]
+    fn default_extra_fills_missing_fields_and_client_wins() {
+        let mut r = route(SystemPromptMode::Off, "");
+        r.default_extra = Some(
+            serde_json::json!({
+                "chat_template_kwargs": {"enable_thinking": false},
+                "top_k": 40
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+
+        let mut req = request(vec![("user", "hi")]);
+        req.extra.insert("top_k".to_string(), serde_json::json!(7));
+        r.apply_default_extra(&mut req);
+
+        // The client's own value is kept; the missing default is inserted.
+        assert_eq!(req.extra["top_k"], serde_json::json!(7));
+        assert_eq!(
+            req.extra["chat_template_kwargs"],
+            serde_json::json!({"enable_thinking": false})
+        );
+
+        // A route without defaults leaves the request untouched.
+        let plain = route(SystemPromptMode::Off, "");
+        let mut other = request(vec![("user", "hi")]);
+        plain.apply_default_extra(&mut other);
+        assert!(other.extra.is_empty());
     }
 }
