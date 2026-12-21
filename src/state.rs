@@ -14,6 +14,8 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub pool: KeyPool,
     pub limiter: RateLimiter,
+    /// Sticky session store for Jev strict/smart routing modes.
+    pub sticky: crate::jev::StickyStore,
 }
 
 impl AppState {
@@ -26,6 +28,7 @@ impl AppState {
             http,
             pool,
             limiter: RateLimiter::new(),
+            sticky: crate::jev::StickyStore::new(),
         }))
     }
 }

@@ -6,6 +6,7 @@ mod config;
 mod crypto;
 mod db;
 mod error;
+mod jev;
 mod keys;
 mod limits;
 mod providers;

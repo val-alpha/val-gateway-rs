@@ -59,6 +59,10 @@ pub struct ResolvedRoute {
     pub system_prompt_mode: SystemPromptMode,
     /// Exact-match response cache TTL in seconds (D5 later phase); 0 opts out.
     pub cache_ttl_seconds: i64,
+    /// Jev pre-generation routing policy; None disables Jev for this route.
+    pub jev_mode: Option<crate::jev::JevMode>,
+    /// Jev switch threshold in (0, 1]; 0 means the default (0.8).
+    pub jev_confidence: f64,
     pub targets: Vec<Target>,
 }
 
@@ -135,7 +139,8 @@ impl ResolvedRoute {
 /// Resolves a model alias to its enabled route with all enabled targets.
 pub async fn resolve(pool: &SqlitePool, alias: &str) -> Result<Option<ResolvedRoute>, ApiError> {
     let route = sqlx::query(
-        "SELECT id, name, system_prompt, system_prompt_mode, COALESCE(cache_ttl_seconds, 0) AS cache_ttl_seconds \
+        "SELECT id, name, system_prompt, system_prompt_mode, COALESCE(cache_ttl_seconds, 0) AS cache_ttl_seconds, \
+                jev_mode, COALESCE(jev_confidence, 0.0) AS jev_confidence \
          FROM routes WHERE name = ? AND enabled = 1",
     )
     .bind(alias)
@@ -185,6 +190,10 @@ pub async fn resolve(pool: &SqlitePool, alias: &str) -> Result<Option<ResolvedRo
         system_prompt: route.get("system_prompt"),
         system_prompt_mode,
         cache_ttl_seconds: route.get("cache_ttl_seconds"),
+        jev_mode: route
+            .get::<Option<String>, _>("jev_mode")
+            .and_then(|mode| crate::jev::JevMode::parse(&mode)),
+        jev_confidence: route.get("jev_confidence"),
         targets,
     }))
 }
@@ -229,6 +238,8 @@ mod tests {
             system_prompt: prompt.to_string(),
             system_prompt_mode: mode,
             cache_ttl_seconds: 0,
+            jev_mode: None,
+            jev_confidence: 0.0,
             targets: vec![],
         }
     }

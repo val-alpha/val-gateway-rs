@@ -271,8 +271,9 @@ async fn execute_non_stream(
     session: &str,
 ) -> Result<(ChatResponse, Served), ApiError> {
     let mut last_failure: Option<String> = None;
+    let ordered = crate::jev::order_targets(state, route, request, session).await;
 
-    for (attempt_index, target) in route.ordered_targets().into_iter().enumerate() {
+    for (attempt_index, target) in ordered.into_iter().enumerate() {
         if attempt_index >= router::MAX_ATTEMPTS {
             break;
         }
@@ -354,8 +355,9 @@ async fn open_stream(
     session: &str,
 ) -> Result<(EventStream, Served), ApiError> {
     let mut last_failure: Option<String> = None;
+    let ordered = crate::jev::order_targets(state, route, request, session).await;
 
-    for (attempt_index, target) in route.ordered_targets().into_iter().enumerate() {
+    for (attempt_index, target) in ordered.into_iter().enumerate() {
         if attempt_index >= router::MAX_ATTEMPTS {
             break;
         }

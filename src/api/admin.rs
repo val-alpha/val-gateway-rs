@@ -135,6 +135,27 @@ fn optional_f64(body: &Value, field: &str) -> Result<Option<f64>, ApiError> {
     }
 }
 
+/// Jev routing policy: one of the three modes, or absent/null to disable.
+fn optional_jev_mode(body: &Value) -> Result<Option<String>, ApiError> {
+    match optional_string(body, "jev_mode")? {
+        Some(value) => Ok(Some(validated_option(
+            Some(value),
+            &["strict", "smart", "per-turn"],
+            "jev_mode",
+        )?)),
+        None => Ok(None),
+    }
+}
+
+/// Jev switch threshold: a number in (0, 1]; absent or null keeps the default.
+fn optional_confidence(body: &Value, field: &str) -> Result<Option<f64>, ApiError> {
+    match optional_f64(body, field)? {
+        Some(value) if value > 0.0 && value <= 1.0 => Ok(Some(value)),
+        Some(_) => Err(ApiError::bad_request(format!("{field} must be in (0, 1]"))),
+        None => Ok(None),
+    }
+}
+
 fn validated_option(
     value: Option<String>,
     allowed: &[&str],
@@ -462,7 +483,8 @@ pub async fn list_routes(
     require_admin(&state, &headers)?;
 
     let route_rows = sqlx::query(
-        "SELECT id, name, system_prompt, system_prompt_mode, enabled, context_length, cache_ttl_seconds FROM routes ORDER BY id",
+        "SELECT id, name, system_prompt, system_prompt_mode, enabled, context_length, cache_ttl_seconds, \
+                jev_mode, jev_confidence FROM routes ORDER BY id",
     )
     .fetch_all(&state.db)
     .await
@@ -505,6 +527,8 @@ pub async fn list_routes(
                 "enabled": row.get::<i64, _>("enabled") == 1,
                 "context_length": row.get::<Option<i64>, _>("context_length"),
                 "cache_ttl_seconds": row.get::<Option<i64>, _>("cache_ttl_seconds"),
+                "jev_mode": row.get::<Option<String>, _>("jev_mode"),
+                "jev_confidence": row.get::<Option<f64>, _>("jev_confidence"),
                 "targets": targets,
             })
         })
@@ -529,15 +553,19 @@ pub async fn create_route(
     )?;
     let context_length = optional_i64(&body, "context_length")?.filter(|v| *v > 0);
     let cache_ttl_seconds = optional_i64(&body, "cache_ttl_seconds")?.filter(|v| *v > 0);
+    let jev_mode = optional_jev_mode(&body)?;
+    let jev_confidence = optional_confidence(&body, "jev_confidence")?;
 
     let result = sqlx::query(
-        "INSERT INTO routes (name, system_prompt, system_prompt_mode, context_length, cache_ttl_seconds) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO routes (name, system_prompt, system_prompt_mode, context_length, cache_ttl_seconds, jev_mode, jev_confidence) VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(name)
     .bind(system_prompt)
     .bind(mode)
     .bind(context_length)
     .bind(cache_ttl_seconds)
+    .bind(jev_mode)
+    .bind(jev_confidence)
     .execute(&state.db)
     .await
     .map_err(|e| {
@@ -563,7 +591,8 @@ pub async fn update_route(
     require_admin(&state, &headers)?;
 
     let row = sqlx::query(
-        "SELECT name, system_prompt, system_prompt_mode, enabled, context_length, cache_ttl_seconds FROM routes WHERE id = ?",
+        "SELECT name, system_prompt, system_prompt_mode, enabled, context_length, cache_ttl_seconds, \
+                jev_mode, jev_confidence FROM routes WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(&state.db)
@@ -577,6 +606,8 @@ pub async fn update_route(
     let mut enabled: i64 = row.get("enabled");
     let mut context_length: Option<i64> = row.get("context_length");
     let mut cache_ttl_seconds: Option<i64> = row.get("cache_ttl_seconds");
+    let mut jev_mode: Option<String> = row.get("jev_mode");
+    let mut jev_confidence: Option<f64> = row.get("jev_confidence");
 
     if let Some(value) = optional_string(&body, "name")? {
         name = value;
@@ -614,9 +645,23 @@ pub async fn update_route(
     } else if explicit_null(&body, "cache_ttl_seconds") {
         cache_ttl_seconds = None;
     }
+    if let Some(value) = optional_jev_mode(&body)? {
+        jev_mode = Some(value);
+    } else if explicit_null(&body, "jev_mode") {
+        jev_mode = None;
+    }
+    if body.get("jev_confidence").is_some_and(|v| !v.is_null()) {
+        jev_confidence = Some(
+            optional_confidence(&body, "jev_confidence")?.ok_or_else(|| {
+                ApiError::bad_request("jev_confidence must be a number in (0, 1]")
+            })?,
+        );
+    } else if explicit_null(&body, "jev_confidence") {
+        jev_confidence = None;
+    }
 
     sqlx::query(
-        "UPDATE routes SET name = ?, system_prompt = ?, system_prompt_mode = ?, enabled = ?, context_length = ?, cache_ttl_seconds = ? WHERE id = ?",
+        "UPDATE routes SET name = ?, system_prompt = ?, system_prompt_mode = ?, enabled = ?, context_length = ?, cache_ttl_seconds = ?, jev_mode = ?, jev_confidence = ? WHERE id = ?",
     )
     .bind(&name)
     .bind(&system_prompt)
@@ -624,6 +669,8 @@ pub async fn update_route(
     .bind(enabled)
     .bind(context_length)
     .bind(cache_ttl_seconds)
+    .bind(&jev_mode)
+    .bind(jev_confidence)
     .bind(id)
     .execute(&state.db)
     .await
