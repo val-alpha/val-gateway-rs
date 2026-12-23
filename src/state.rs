@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use sqlx::SqlitePool;
+use sqlx::AnyPool;
 
 use crate::config::Config;
 use crate::keys::pool::KeyPool;
@@ -9,7 +9,7 @@ use crate::limits::RateLimiter;
 
 /// Shared application state handed to every handler.
 pub struct AppState {
-    pub db: SqlitePool,
+    pub db: AnyPool,
     pub config: Config,
     pub http: reqwest::Client,
     pub pool: KeyPool,
@@ -19,7 +19,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(db: SqlitePool, config: Config) -> anyhow::Result<Arc<Self>> {
+    pub fn new(db: AnyPool, config: Config) -> anyhow::Result<Arc<Self>> {
         let http = build_http_client(config.connect_timeout_secs, config.read_timeout_secs)?;
         let pool = KeyPool::new(db.clone());
         Ok(Arc::new(Self {

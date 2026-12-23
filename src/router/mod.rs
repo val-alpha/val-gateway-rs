@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use rand::Rng;
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 use crate::error::ApiError;
 use crate::providers::{ChatMessage, ChatRequest};
@@ -154,11 +154,11 @@ impl ResolvedRoute {
 }
 
 /// Resolves a model alias to its enabled route with all enabled targets.
-pub async fn resolve(pool: &SqlitePool, alias: &str) -> Result<Option<ResolvedRoute>, ApiError> {
+pub async fn resolve(pool: &AnyPool, alias: &str) -> Result<Option<ResolvedRoute>, ApiError> {
     let route = sqlx::query(
         "SELECT id, name, system_prompt, system_prompt_mode, COALESCE(cache_ttl_seconds, 0) AS cache_ttl_seconds, \
                 jev_mode, COALESCE(jev_confidence, 0.0) AS jev_confidence, default_extra \
-         FROM routes WHERE name = ? AND enabled = 1",
+         FROM routes WHERE name = $1 AND enabled = 1",
     )
     .bind(alias)
     .fetch_optional(pool)
@@ -179,7 +179,7 @@ pub async fn resolve(pool: &SqlitePool, alias: &str) -> Result<Option<ResolvedRo
                 rt.upstream_model, rt.priority, rt.weight, rt.supports_vision, p.relay_pool \
          FROM route_targets rt \
          JOIN providers p ON p.id = rt.provider_id \
-         WHERE rt.route_id = ? AND p.enabled = 1 \
+         WHERE rt.route_id = $1 AND p.enabled = 1 \
          ORDER BY rt.priority ASC, rt.weight DESC",
     )
     .bind(id)
@@ -196,7 +196,7 @@ pub async fn resolve(pool: &SqlitePool, alias: &str) -> Result<Option<ResolvedRo
         upstream_model: row.upstream_model,
         priority: row.priority,
         weight: row.weight,
-        supports_vision: row.supports_vision,
+        supports_vision: row.supports_vision != 0,
         relay_pool: row.relay_pool,
     })
     .collect();
@@ -229,7 +229,7 @@ struct TargetRow {
     upstream_model: String,
     priority: i64,
     weight: i64,
-    supports_vision: bool,
+    supports_vision: i64,
     relay_pool: Option<String>,
 }
 

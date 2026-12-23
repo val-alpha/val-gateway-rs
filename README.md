@@ -5,8 +5,9 @@ endpoint (plus an Anthropic-compatible endpoint) in front of many providers, wit
 multi-key rotation, model aliases/combos, per-route system prompts, prompt-cache
 aware routing, and client API keys with per-key limits.
 
-Designed to run as a single executable on Windows (no Docker, no external services):
-SQLite storage, AES-256-GCM encrypted upstream keys, admin REST API and a small web UI.
+Designed to run as a single executable on Windows. SQLite is the default storage,
+with optional Postgres support for Supabase and Neon. Upstream keys use AES-256-GCM
+encryption, and the gateway includes an admin REST API and a small web UI.
 
 ## Status
 
@@ -39,6 +40,26 @@ Copy-Item .env.example .env
 .\target\release\val-gateway-rs.exe
 ```
 
+## Database
+
+SQLite remains the default:
+
+```dotenv
+DATABASE_URL=sqlite://gateway.db?mode=rwc
+```
+
+To use Supabase or another Postgres provider, set `DATABASE_URL` to its Postgres
+connection string instead:
+
+```dotenv
+DATABASE_URL=postgresql://postgres:password@db.example.supabase.co:5432/postgres
+```
+
+The gateway selects the backend from the URL and runs the matching migrations on
+startup. Existing SQLite databases keep their original migrations and data. Use a
+Postgres connection that supports prepared statements, such as the direct or session
+pooler connection. Never commit the connection string because it contains a password.
+
 ## Admin API
 
 All `/admin` endpoints require `Authorization: Bearer <ADMIN_TOKEN>`.
@@ -70,7 +91,7 @@ Open `http://localhost:8000/admin/ui` in a browser and sign in with `ADMIN_TOKEN
 
 ## Windows deployment
 
-The gateway is a single `.exe` with SQLite storage. Everything it needs
+The gateway is a single `.exe` with SQLite storage by default, or Postgres when configured. Everything it needs
 (`.env`, `gateway.db`, `gateway.db-wal`, `gateway.db-shm`) is resolved
 relative to the **working directory**, so run it from a dedicated folder.
 

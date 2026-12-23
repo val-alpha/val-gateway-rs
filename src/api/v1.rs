@@ -6,7 +6,7 @@ use axum::Json;
 use futures_util::StreamExt;
 use rand::Rng;
 use serde_json::{json, Value};
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -174,7 +174,7 @@ struct Served {
 /// key's daily and monthly usage counters. Logging failures never fail the
 /// request itself.
 async fn persist_log(
-    db: &SqlitePool,
+    db: &AnyPool,
     entry: LogEntry,
     client_key_id: Option<i64>,
     status: i64,
@@ -209,7 +209,7 @@ async fn persist_log(
 /// copy of the logging context.
 #[derive(Debug, Clone)]
 struct StreamLog {
-    db: SqlitePool,
+    db: AnyPool,
     route: String,
     served: Served,
     client_key_id: i64,
@@ -451,7 +451,7 @@ async fn open_stream(
 /// on to the next target without cooldown (the problem is not the upstream).
 /// Database errors still propagate.
 async fn decrypt_key(state: &AppState, key_id: i64) -> Result<Option<String>, ApiError> {
-    let Some(row) = sqlx::query("SELECT encrypted_key FROM api_keys WHERE id = ?")
+    let Some(row) = sqlx::query("SELECT encrypted_key FROM api_keys WHERE id = $1")
         .bind(key_id)
         .fetch_optional(&state.db)
         .await
@@ -532,7 +532,7 @@ impl CacheContext {
         }
     }
 
-    async fn store(&self, db: &SqlitePool, model: &str, body: &str) {
+    async fn store(&self, db: &AnyPool, model: &str, body: &str) {
         let entry = cache::Entry {
             key: &self.key,
             route_id: self.route_id,
@@ -591,7 +591,7 @@ async fn log_cache_hit(
 /// the original render path later. A stream that errors or ends without a
 /// Finish event is never stored.
 struct StreamCapture {
-    db: SqlitePool,
+    db: AnyPool,
     context: CacheContext,
     model: String,
     events: Vec<CanonicalEvent>,
@@ -1440,8 +1440,7 @@ mod failover_tests {
     use serde_json::json;
 
     async fn app_state() -> Arc<AppState> {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::db::init("sqlite::memory:").await.unwrap();
         let config = crate::config::Config {
             host: "127.0.0.1".to_string(),
             port: 0,
@@ -1457,36 +1456,36 @@ mod failover_tests {
     async fn seed_route_with_poisoned_key(state: &AppState, route: &str) {
         let provider = sqlx::query(
             "INSERT INTO providers (name, adapter_type, base_url, rotation) \
-             VALUES ('poisoned-provider', 'openai_compat', 'http://127.0.0.1:9/v1', 'round_robin')",
+             VALUES ('poisoned-provider', 'openai_compat', 'http://127.0.0.1:9/v1', 'round_robin') RETURNING id",
         )
-        .execute(&state.db)
+        .fetch_one(&state.db)
         .await
         .unwrap();
-        let provider_id = provider.last_insert_rowid();
+        let provider_id = provider.get::<i64, _>("id");
         // A stored ciphertext that cannot be decrypted with the configured key.
-        sqlx::query("INSERT INTO api_keys (provider_id, encrypted_key, weight) VALUES (?, 'not-a-valid-ciphertext', 1)")
+        sqlx::query("INSERT INTO api_keys (provider_id, encrypted_key, weight) VALUES ($1, 'not-a-valid-ciphertext', 1)")
             .bind(provider_id)
             .execute(&state.db)
             .await
             .unwrap();
         let route_row = sqlx::query(
             "INSERT INTO routes (name, system_prompt, system_prompt_mode, enabled) \
-             VALUES (?, '', 'off', 1)",
+             VALUES ($1, '', 'off', 1) RETURNING id",
         )
         .bind(route)
-        .execute(&state.db)
+        .fetch_one(&state.db)
         .await
         .unwrap();
         sqlx::query(
             "INSERT INTO route_targets (route_id, provider_id, upstream_model, priority, weight) \
-             VALUES (?, ?, 'upstream-model', 1, 1)",
+             VALUES ($1, $2, 'upstream-model', 1, 1)",
         )
-        .bind(route_row.last_insert_rowid())
+        .bind(route_row.get::<i64, _>("id"))
         .bind(provider_id)
         .execute(&state.db)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO client_keys (name, key_hash, enabled) VALUES ('test', ?, 1)")
+        sqlx::query("INSERT INTO client_keys (name, key_hash, enabled) VALUES ('test', $1, 1)")
             .bind(crate::auth::hash_key("sk-gw-failover-test"))
             .execute(&state.db)
             .await
@@ -1559,7 +1558,7 @@ mod stream_render_tests {
 
     async fn sse_lines(stream: EventStream, anthropic: bool) -> Vec<(String, Value)> {
         let log = StreamLog {
-            db: sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap(),
+            db: crate::db::init("sqlite::memory:").await.unwrap(),
             route: "test".to_string(),
             served: Served {
                 provider: "p".to_string(),

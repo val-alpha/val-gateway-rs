@@ -3,7 +3,7 @@ use axum::http::HeaderMap;
 use axum::Json;
 use rand::Rng;
 use serde_json::{json, Value};
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 use std::sync::Arc;
 
 use crate::auth;
@@ -186,11 +186,8 @@ fn validated_option(
 }
 
 /// UTC date defaults (`YYYY-MM-DD`) for usage range filters.
-async fn today(db: &SqlitePool) -> Result<String, ApiError> {
-    sqlx::query_scalar("SELECT date('now')")
-        .fetch_one(db)
-        .await
-        .map_err(db_error)
+async fn today(_db: &AnyPool) -> Result<String, ApiError> {
+    Ok(crate::time::today())
 }
 
 // ---------------------------------------------------------------- providers
@@ -250,14 +247,14 @@ pub async fn create_provider(
     let relay_pool = relay_pool_json(&body)?;
 
     let result = sqlx::query(
-        "INSERT INTO providers (name, adapter_type, base_url, rotation, relay_pool) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO providers (name, adapter_type, base_url, rotation, relay_pool) VALUES ($1, $2, $3, $4, $5) RETURNING id",
     )
     .bind(name)
     .bind(adapter_type)
     .bind(base_url)
     .bind(rotation)
     .bind(relay_pool)
-    .execute(&state.db)
+    .fetch_one(&state.db)
     .await
     .map_err(|e| {
         if e.as_database_error()
@@ -270,7 +267,7 @@ pub async fn create_provider(
         }
     })?;
 
-    Ok(Json(json!({"id": result.last_insert_rowid()})))
+    Ok(Json(json!({"id": result.get::<i64, _>("id")})))
 }
 
 pub async fn update_provider(
@@ -282,7 +279,7 @@ pub async fn update_provider(
     require_admin(&state, &headers)?;
 
     let row = sqlx::query(
-        "SELECT name, adapter_type, base_url, rotation, enabled, relay_pool FROM providers WHERE id = ?",
+        "SELECT name, adapter_type, base_url, rotation, enabled, relay_pool FROM providers WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(&state.db)
@@ -316,7 +313,7 @@ pub async fn update_provider(
         relay_pool = value;
     }
 
-    sqlx::query("UPDATE providers SET name = ?, adapter_type = ?, base_url = ?, rotation = ?, enabled = ?, relay_pool = ? WHERE id = ?")
+    sqlx::query("UPDATE providers SET name = $1, adapter_type = $2, base_url = $3, rotation = $4, enabled = $5, relay_pool = $6 WHERE id = $7")
         .bind(&name)
         .bind(&adapter_type)
         .bind(&base_url)
@@ -338,7 +335,7 @@ pub async fn delete_provider(
 ) -> Result<Json<Value>, ApiError> {
     require_admin(&state, &headers)?;
 
-    sqlx::query("DELETE FROM providers WHERE id = ?")
+    sqlx::query("DELETE FROM providers WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await
@@ -368,7 +365,7 @@ pub async fn create_key(
     let encrypted = crate::crypto::encrypt(&state.config.encryption_key, raw_key.as_bytes())
         .map_err(|e| ApiError::internal(format!("key encryption failed: {e}")))?;
 
-    let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM providers WHERE id = ?")
+    let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM providers WHERE id = $1")
         .bind(id)
         .fetch_optional(&state.db)
         .await
@@ -378,15 +375,15 @@ pub async fn create_key(
     }
 
     let result =
-        sqlx::query("INSERT INTO api_keys (provider_id, encrypted_key, weight) VALUES (?, ?, ?)")
+        sqlx::query("INSERT INTO api_keys (provider_id, encrypted_key, weight) VALUES ($1, $2, $3) RETURNING id")
             .bind(id)
             .bind(&encrypted)
             .bind(weight)
-            .execute(&state.db)
+            .fetch_one(&state.db)
             .await
             .map_err(db_error)?;
 
-    Ok(Json(json!({"id": result.last_insert_rowid()})))
+    Ok(Json(json!({"id": result.get::<i64, _>("id")})))
 }
 
 pub async fn list_keys(
@@ -398,7 +395,7 @@ pub async fn list_keys(
 
     let rows = sqlx::query(
         "SELECT id, weight, status, cooldown_until, total_requests, total_errors, created_at \
-         FROM api_keys WHERE provider_id = ? ORDER BY id",
+         FROM api_keys WHERE provider_id = $1 ORDER BY id",
     )
     .bind(id)
     .fetch_all(&state.db)
@@ -431,7 +428,7 @@ pub async fn update_key(
 ) -> Result<Json<Value>, ApiError> {
     require_admin(&state, &headers)?;
 
-    let row = sqlx::query("SELECT weight, status FROM api_keys WHERE id = ?")
+    let row = sqlx::query("SELECT weight, status FROM api_keys WHERE id = $1")
         .bind(id)
         .fetch_optional(&state.db)
         .await
@@ -451,7 +448,7 @@ pub async fn update_key(
     // Re-activating a key clears its cooldown and error streak.
     if status == "active" {
         sqlx::query(
-            "UPDATE api_keys SET weight = ?, status = ?, cooldown_until = NULL, recent_errors = 0 WHERE id = ?",
+            "UPDATE api_keys SET weight = $1, status = $2, cooldown_until = NULL, recent_errors = 0 WHERE id = $3",
         )
         .bind(weight)
         .bind(status)
@@ -460,7 +457,7 @@ pub async fn update_key(
         .await
         .map_err(db_error)?;
     } else {
-        sqlx::query("UPDATE api_keys SET weight = ?, status = ? WHERE id = ?")
+        sqlx::query("UPDATE api_keys SET weight = $1, status = $2 WHERE id = $3")
             .bind(weight)
             .bind(&status)
             .bind(id)
@@ -479,7 +476,7 @@ pub async fn delete_key(
 ) -> Result<Json<Value>, ApiError> {
     require_admin(&state, &headers)?;
 
-    sqlx::query("DELETE FROM api_keys WHERE id = ?")
+    sqlx::query("DELETE FROM api_keys WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await
@@ -528,7 +525,7 @@ pub async fn list_routes(
                         "priority": t.get::<i64, _>("priority"),
                         "weight": t.get::<i64, _>("weight"),
                         "context_length": t.get::<Option<i64>, _>("context_length"),
-                        "supports_vision": t.get::<bool, _>("supports_vision"),
+                        "supports_vision": t.get::<i64, _>("supports_vision") == 1,
                     })
                 })
                 .collect();
@@ -575,7 +572,7 @@ pub async fn create_route(
     let default_extra = optional_json_object(&body, "default_extra")?;
 
     let result = sqlx::query(
-        "INSERT INTO routes (name, system_prompt, system_prompt_mode, context_length, cache_ttl_seconds, jev_mode, jev_confidence, default_extra) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO routes (name, system_prompt, system_prompt_mode, context_length, cache_ttl_seconds, jev_mode, jev_confidence, default_extra) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
     )
     .bind(name)
     .bind(system_prompt)
@@ -585,7 +582,7 @@ pub async fn create_route(
     .bind(jev_mode)
     .bind(jev_confidence)
     .bind(default_extra)
-    .execute(&state.db)
+    .fetch_one(&state.db)
     .await
     .map_err(|e| {
         if e.as_database_error()
@@ -598,7 +595,7 @@ pub async fn create_route(
         }
     })?;
 
-    Ok(Json(json!({"id": result.last_insert_rowid()})))
+    Ok(Json(json!({"id": result.get::<i64, _>("id")})))
 }
 
 pub async fn update_route(
@@ -611,7 +608,7 @@ pub async fn update_route(
 
     let row = sqlx::query(
         "SELECT name, system_prompt, system_prompt_mode, enabled, context_length, cache_ttl_seconds, \
-                jev_mode, jev_confidence, default_extra FROM routes WHERE id = ?",
+                jev_mode, jev_confidence, default_extra FROM routes WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(&state.db)
@@ -686,7 +683,7 @@ pub async fn update_route(
     }
 
     sqlx::query(
-        "UPDATE routes SET name = ?, system_prompt = ?, system_prompt_mode = ?, enabled = ?, context_length = ?, cache_ttl_seconds = ?, jev_mode = ?, jev_confidence = ?, default_extra = ? WHERE id = ?",
+        "UPDATE routes SET name = $1, system_prompt = $2, system_prompt_mode = $3, enabled = $4, context_length = $5, cache_ttl_seconds = $6, jev_mode = $7, jev_confidence = $8, default_extra = $9 WHERE id = $10",
     )
     .bind(&name)
     .bind(&system_prompt)
@@ -712,7 +709,7 @@ pub async fn delete_route(
 ) -> Result<Json<Value>, ApiError> {
     require_admin(&state, &headers)?;
 
-    sqlx::query("DELETE FROM routes WHERE id = ?")
+    sqlx::query("DELETE FROM routes WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await
@@ -738,7 +735,7 @@ pub async fn create_target(
 
     let result = sqlx::query(
         "INSERT INTO route_targets (route_id, provider_id, upstream_model, priority, weight, context_length, supports_vision) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
     )
     .bind(id)
     .bind(provider_id)
@@ -746,8 +743,8 @@ pub async fn create_target(
     .bind(priority)
     .bind(weight)
     .bind(context_length)
-    .bind(supports_vision)
-    .execute(&state.db)
+    .bind(supports_vision as i64)
+    .fetch_one(&state.db)
     .await
     .map_err(|e| {
         if is_foreign_key_violation(&e) {
@@ -757,7 +754,7 @@ pub async fn create_target(
         }
     })?;
 
-    Ok(Json(json!({"id": result.last_insert_rowid()})))
+    Ok(Json(json!({"id": result.get::<i64, _>("id")})))
 }
 
 pub async fn list_targets(
@@ -770,7 +767,7 @@ pub async fn list_targets(
     let rows = sqlx::query(
         "SELECT t.id, t.provider_id, p.name AS provider_name, t.upstream_model, t.priority, t.weight, t.context_length, t.supports_vision \
          FROM route_targets t JOIN providers p ON p.id = t.provider_id \
-         WHERE t.route_id = ? ORDER BY t.priority, t.id",
+         WHERE t.route_id = $1 ORDER BY t.priority, t.id",
     )
     .bind(id)
     .fetch_all(&state.db)
@@ -788,7 +785,7 @@ pub async fn list_targets(
                 "priority": row.get::<i64, _>("priority"),
                 "weight": row.get::<i64, _>("weight"),
                 "context_length": row.get::<Option<i64>, _>("context_length"),
-                "supports_vision": row.get::<bool, _>("supports_vision"),
+                "supports_vision": row.get::<i64, _>("supports_vision") == 1,
             })
         })
         .collect();
@@ -803,7 +800,7 @@ pub async fn delete_target(
 ) -> Result<Json<Value>, ApiError> {
     require_admin(&state, &headers)?;
 
-    sqlx::query("DELETE FROM route_targets WHERE id = ?")
+    sqlx::query("DELETE FROM route_targets WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await
@@ -820,7 +817,7 @@ pub async fn update_target(
     require_admin(&state, &headers)?;
 
     let row = sqlx::query(
-        "SELECT provider_id, upstream_model, priority, weight, context_length, supports_vision FROM route_targets WHERE id = ?",
+        "SELECT provider_id, upstream_model, priority, weight, context_length, supports_vision FROM route_targets WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(&state.db)
@@ -833,7 +830,7 @@ pub async fn update_target(
     let mut priority: i64 = row.get("priority");
     let mut weight: i64 = row.get("weight");
     let mut context_length: Option<i64> = row.get("context_length");
-    let mut supports_vision: bool = row.get("supports_vision");
+    let mut supports_vision: bool = row.get::<i64, _>("supports_vision") == 1;
 
     if let Some(value) = optional_i64(&body, "provider_id")? {
         provider_id = value;
@@ -862,14 +859,14 @@ pub async fn update_target(
     }
 
     let result = sqlx::query(
-        "UPDATE route_targets SET provider_id = ?, upstream_model = ?, priority = ?, weight = ?, context_length = ?, supports_vision = ? WHERE id = ?",
+        "UPDATE route_targets SET provider_id = $1, upstream_model = $2, priority = $3, weight = $4, context_length = $5, supports_vision = $6 WHERE id = $7",
     )
     .bind(provider_id)
     .bind(&upstream_model)
     .bind(priority)
     .bind(weight)
     .bind(context_length)
-    .bind(supports_vision)
+    .bind(supports_vision as i64)
     .bind(id)
     .execute(&state.db)
     .await
@@ -890,7 +887,7 @@ pub async fn update_target(
 
 // -------------------------------------------------------------- client keys
 
-fn client_key_rows(rows: &[sqlx::sqlite::SqliteRow]) -> Vec<Value> {
+fn client_key_rows(rows: &[sqlx::any::AnyRow]) -> Vec<Value> {
     rows.iter()
         .map(|row| {
             json!({
@@ -944,7 +941,7 @@ pub async fn create_client_key(
 
     let result = sqlx::query(
         "INSERT INTO client_keys (name, key_hash, expires_at, rpm, rpd, monthly_quota, \
-         token_quota, budget, allowed_routes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         token_quota, budget, allowed_routes) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
     )
     .bind(name)
     .bind(&key_hash)
@@ -955,12 +952,12 @@ pub async fn create_client_key(
     .bind(optional_i64(&body, "token_quota")?)
     .bind(optional_f64(&body, "budget")?)
     .bind(optional_string(&body, "allowed_routes")?)
-    .execute(&state.db)
+    .fetch_one(&state.db)
     .await
     .map_err(db_error)?;
 
     Ok(Json(json!({
-        "id": result.last_insert_rowid(),
+        "id": result.get::<i64, _>("id"),
         "key": raw_key,
         "note": "store this key now; it is not retrievable later",
     })))
@@ -976,7 +973,7 @@ pub async fn update_client_key(
 
     let row = sqlx::query(
         "SELECT name, enabled, expires_at, rpm, rpd, monthly_quota, token_quota, budget, allowed_routes \
-         FROM client_keys WHERE id = ?",
+         FROM client_keys WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(&state.db)
@@ -1037,8 +1034,8 @@ pub async fn update_client_key(
     }
 
     sqlx::query(
-        "UPDATE client_keys SET name = ?, enabled = ?, expires_at = ?, rpm = ?, rpd = ?, \
-         monthly_quota = ?, token_quota = ?, budget = ?, allowed_routes = ? WHERE id = ?",
+        "UPDATE client_keys SET name = $1, enabled = $2, expires_at = $3, rpm = $4, rpd = $5, \
+         monthly_quota = $6, token_quota = $7, budget = $8, allowed_routes = $9 WHERE id = $10",
     )
     .bind(&name)
     .bind(enabled)
@@ -1064,7 +1061,7 @@ pub async fn delete_client_key(
 ) -> Result<Json<Value>, ApiError> {
     require_admin(&state, &headers)?;
 
-    sqlx::query("DELETE FROM client_keys WHERE id = ?")
+    sqlx::query("DELETE FROM client_keys WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await
@@ -1163,7 +1160,7 @@ pub async fn usage_logs(
     let rows = sqlx::query(
         "SELECT id, route, model, provider, key_id, client_key_id, prompt_tokens, \
          completion_tokens, cache_read_tokens, cost, latency_ms, status, cache_hit, created_at \
-         FROM request_logs ORDER BY id DESC LIMIT ?",
+         FROM request_logs ORDER BY id DESC LIMIT $1",
     )
     .bind(limit)
     .fetch_all(&state.db)
@@ -1260,12 +1257,19 @@ pub async fn set_model_price(
     let cached = optional_f64(&body, "cached_input_per_million")?;
 
     sqlx::query(
-        "INSERT INTO model_prices (model, input_per_million, output_per_million, cached_input_per_million)          VALUES (?, ?, ?, ?)          ON CONFLICT(model) DO UPDATE SET              input_per_million = excluded.input_per_million,              output_per_million = excluded.output_per_million,              cached_input_per_million = excluded.cached_input_per_million,              updated_at = datetime('now')",
+        "INSERT INTO model_prices (model, input_per_million, output_per_million, cached_input_per_million, updated_at) \
+         VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT(model) DO UPDATE SET \
+             input_per_million = excluded.input_per_million, \
+             output_per_million = excluded.output_per_million, \
+             cached_input_per_million = excluded.cached_input_per_million, \
+             updated_at = excluded.updated_at",
     )
     .bind(&model)
     .bind(input)
     .bind(output)
     .bind(cached)
+    .bind(crate::time::timestamp())
     .execute(&state.db)
     .await
     .map_err(db_error)?;
@@ -1279,8 +1283,7 @@ mod tests {
     use crate::config::Config;
 
     async fn app_state() -> Arc<AppState> {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::db::init("sqlite::memory:").await.unwrap();
         let config = Config {
             host: "127.0.0.1".to_string(),
             port: 0,
@@ -1307,12 +1310,12 @@ mod tests {
     }
 
     async fn seed_provider(state: &AppState, name: &str) -> i64 {
-        sqlx::query("INSERT INTO providers (name, adapter_type, base_url) VALUES (?, 'openai_compat', 'https://example.test/v1')")
+        sqlx::query("INSERT INTO providers (name, adapter_type, base_url) VALUES ($1, 'openai_compat', 'https://example.test/v1') RETURNING id")
             .bind(name)
-            .execute(&state.db)
+            .fetch_one(&state.db)
             .await
             .unwrap()
-            .last_insert_rowid()
+            .get::<i64, _>("id")
     }
 
     #[tokio::test]
@@ -1454,7 +1457,7 @@ mod tests {
         assert_eq!(listed.0["keys"][0]["status"], "active");
 
         let encrypted: String =
-            sqlx::query_scalar("SELECT encrypted_key FROM api_keys WHERE id = ?")
+            sqlx::query_scalar("SELECT encrypted_key FROM api_keys WHERE id = $1")
                 .bind(key_id)
                 .fetch_one(&state.db)
                 .await
@@ -1470,7 +1473,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let status: String = sqlx::query_scalar("SELECT status FROM api_keys WHERE id = ?")
+        let status: String = sqlx::query_scalar("SELECT status FROM api_keys WHERE id = $1")
             .bind(key_id)
             .fetch_one(&state.db)
             .await
@@ -1504,7 +1507,7 @@ mod tests {
             .as_i64()
             .unwrap();
 
-        sqlx::query("UPDATE api_keys SET status = 'cooldown', cooldown_until = ?, recent_errors = 2 WHERE id = ?")
+        sqlx::query("UPDATE api_keys SET status = 'cooldown', cooldown_until = $1, recent_errors = 2 WHERE id = $2")
             .bind(auth::unix_now() + 600)
             .bind(key_id)
             .execute(&state.db)
@@ -1520,7 +1523,7 @@ mod tests {
         .await
         .unwrap();
         let (status, recent, cooldown): (String, i64, Option<i64>) = sqlx::query_as(
-            "SELECT status, recent_errors, cooldown_until FROM api_keys WHERE id = ?",
+            "SELECT status, recent_errors, cooldown_until FROM api_keys WHERE id = $1",
         )
         .bind(key_id)
         .fetch_one(&state.db)
@@ -1582,11 +1585,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let mode: String = sqlx::query_scalar("SELECT system_prompt_mode FROM routes WHERE id = ?")
-            .bind(route_id)
-            .fetch_one(&state.db)
-            .await
-            .unwrap();
+        let mode: String =
+            sqlx::query_scalar("SELECT system_prompt_mode FROM routes WHERE id = $1")
+                .bind(route_id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
         assert_eq!(mode, "replace");
 
         let _ = delete_target(state_of(&state), headers.clone(), Path(target_id))
@@ -1660,7 +1664,7 @@ mod tests {
         .await
         .unwrap();
         let (quota, enabled): (i64, i64) =
-            sqlx::query_as("SELECT monthly_quota, enabled FROM client_keys WHERE id = ?")
+            sqlx::query_as("SELECT monthly_quota, enabled FROM client_keys WHERE id = $1")
                 .bind(id)
                 .fetch_one(&state.db)
                 .await
@@ -1689,13 +1693,14 @@ mod tests {
         sqlx::query(
             "INSERT INTO request_logs (route, model, provider, prompt_tokens, completion_tokens, \
              cache_read_tokens, cost, latency_ms, status, created_at) \
-             VALUES ('r', ?, 'p', ?, ?, ?, ?, 10, 200, datetime('now'))",
+             VALUES ('r', $1, 'p', $2, $3, $4, $5, 10, 200, $6)",
         )
         .bind(model)
         .bind(prompt)
         .bind(completion)
         .bind(cached)
         .bind(cost)
+        .bind(crate::time::timestamp())
         .execute(&state.db)
         .await
         .unwrap();

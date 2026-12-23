@@ -7,7 +7,7 @@
 use anyhow::{bail, Context, Result};
 use rand::Rng;
 use serde_json::{json, Value};
-use sqlx::SqlitePool;
+use sqlx::AnyPool;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -62,8 +62,8 @@ pub fn shim_dir() -> (PathBuf, bool) {
 
 /// Enabled route aliases visible to clients, with whether any enabled target
 /// on the route accepts image input. `(name, supports_vision)`, sorted by name.
-pub async fn detect_models(pool: &SqlitePool) -> Result<Vec<(String, bool)>> {
-    let rows = sqlx::query_as::<_, (String, bool)>(
+pub async fn detect_models(pool: &AnyPool) -> Result<Vec<(String, bool)>> {
+    let rows = sqlx::query_as::<_, (String, i64)>(
         "SELECT r.name AS name, MAX(t.supports_vision) AS vision \
          FROM routes r \
          JOIN route_targets t ON t.route_id = r.id \
@@ -75,7 +75,10 @@ pub async fn detect_models(pool: &SqlitePool) -> Result<Vec<(String, bool)>> {
     .fetch_all(pool)
     .await
     .context("detect gateway routes")?;
-    Ok(rows)
+    Ok(rows
+        .into_iter()
+        .map(|(name, vision)| (name, vision != 0))
+        .collect())
 }
 
 /// Model aliases wired into the launcher's Claude Code model picker.
@@ -157,7 +160,7 @@ fn generate_key() -> String {
 /// Returns the raw client key for the launcher. An existing install's key is
 /// reused when it is still valid in the DB; otherwise a new key is minted and
 /// stored (only its hash, like every client key).
-async fn ensure_client_key(pool: &SqlitePool) -> Result<String> {
+async fn ensure_client_key(pool: &AnyPool) -> Result<String> {
     let settings_path = config_dir().join("settings.json");
     if let Ok(text) = std::fs::read_to_string(&settings_path) {
         if let Ok(value) = serde_json::from_str::<Value>(&text) {
@@ -166,7 +169,7 @@ async fn ensure_client_key(pool: &SqlitePool) -> Result<String> {
                     let key_hash = hash_key(raw);
                     let known = sqlx::query_scalar::<_, i64>(
                         "SELECT COUNT(*) FROM client_keys \
-                         WHERE key_hash = ? AND enabled = 1",
+                         WHERE key_hash = $1 AND enabled = 1",
                     )
                     .bind(&key_hash)
                     .fetch_one(pool)
@@ -184,7 +187,7 @@ async fn ensure_client_key(pool: &SqlitePool) -> Result<String> {
     let key_hash = hash_key(&raw);
     sqlx::query(
         "INSERT INTO client_keys (name, key_hash, enabled, allowed_routes) \
-         VALUES (?, ?, 1, 'all')",
+         VALUES ($1, $2, 1, 'all')",
     )
     .bind(KEY_NAME)
     .bind(&key_hash)
@@ -194,7 +197,7 @@ async fn ensure_client_key(pool: &SqlitePool) -> Result<String> {
     Ok(raw)
 }
 
-pub async fn install(pool: &SqlitePool, host: &str, port: u16) -> Result<()> {
+pub async fn install(pool: &AnyPool, host: &str, port: u16) -> Result<()> {
     let api_key = ensure_client_key(pool).await?;
     let base_url = format!("http://{host}:{port}");
 
@@ -335,7 +338,7 @@ fn start_server_detached(bin: &Path, repo: &Path) -> Result<()> {
 
 /// `clawd --update`: git pull, rebuild, refresh the launcher install and
 /// restart the gateway server.
-pub async fn update(pool: &SqlitePool, host: &str, port: u16) -> Result<()> {
+pub async fn update(pool: &AnyPool, host: &str, port: u16) -> Result<()> {
     let repo = repo_root()?;
     let exe = std::env::current_exe()?;
     let bin = repo
@@ -455,6 +458,26 @@ mod tests {
         let picks = pick_models(&[]);
         assert_eq!(picks.opus, OPUS_MODEL);
         assert_eq!(picks.haiku, HAIKU_MODEL);
+    }
+
+    #[tokio::test]
+    async fn detect_models_reads_integer_vision_flags() {
+        let pool = crate::db::init("sqlite::memory:").await.unwrap();
+        sqlx::query("INSERT INTO providers (id, name, adapter_type, base_url) VALUES (1, 'p', 'openai_compat', 'https://example.test')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO routes (id, name) VALUES (1, 'route')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO route_targets (route_id, provider_id, upstream_model, supports_vision) VALUES (1, 1, 'm', 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let rows = detect_models(&pool).await.unwrap();
+        assert_eq!(rows, vec![("route".to_string(), true)]);
     }
 
     #[test]

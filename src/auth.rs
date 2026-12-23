@@ -1,6 +1,6 @@
 use axum::http::HeaderMap;
 use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
+use sqlx::AnyPool;
 
 use crate::error::ApiError;
 
@@ -52,7 +52,7 @@ fn extract_bearer(headers: &HeaderMap) -> Option<String> {
 
 /// Verifies the Authorization header against an enabled, unexpired client key.
 pub async fn require_client_key(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     headers: &HeaderMap,
 ) -> Result<ClientKey, ApiError> {
     let raw = extract_bearer(headers)
@@ -67,7 +67,7 @@ pub async fn require_client_key(
     let client_key = sqlx::query_as::<_, ClientKey>(
         "SELECT id, name, rpm, rpd, monthly_quota, token_quota, budget, allowed_routes \
          FROM client_keys \
-         WHERE key_hash = ? AND enabled = 1 AND (expires_at IS NULL OR expires_at > ?)",
+         WHERE key_hash = $1 AND enabled = 1 AND (expires_at IS NULL OR expires_at > $2)",
     )
     .bind(&key_hash)
     .bind(now)

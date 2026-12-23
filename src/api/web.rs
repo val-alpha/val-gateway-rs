@@ -319,7 +319,7 @@ fn format_tokens(tokens: i64) -> String {
 /// Effective context limit per upstream model: the route alias override when
 /// set, otherwise the smallest configured target limit on any route serving
 /// the model.
-async fn context_limits(db: &sqlx::SqlitePool) -> Result<HashMap<String, i64>, sqlx::Error> {
+async fn context_limits(db: &sqlx::AnyPool) -> Result<HashMap<String, i64>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT t.upstream_model AS model, MIN(COALESCE(r.context_length, t.context_length)) AS eff \
          FROM route_targets t JOIN routes r ON r.id = t.route_id \
@@ -337,7 +337,7 @@ async fn context_limits(db: &sqlx::SqlitePool) -> Result<HashMap<String, i64>, s
 /// Builds usage rows and totals for one period, including the per-model
 /// context headroom notes (empty for groups that are not a model name).
 async fn usage_section(
-    db: &sqlx::SqlitePool,
+    db: &sqlx::AnyPool,
     group_by: &str,
     from: &str,
     to: &str,
@@ -411,25 +411,11 @@ async fn usage_section(
     Ok((usage_rows, totals))
 }
 
-/// Validates a date filter value through SQLite's date() (NULL when invalid),
-/// falling back to the default. Keeps arbitrary query strings out of SQL.
-async fn sanitize_date(db: &sqlx::SqlitePool, raw: Option<&String>, fallback: &str) -> String {
-    let value = match raw {
-        Some(value) => value.trim(),
-        None => return fallback.to_string(),
-    };
-    if value.is_empty() {
-        return fallback.to_string();
-    }
-    let parsed: Option<Option<String>> = sqlx::query_scalar("SELECT CAST(date(?) AS TEXT)")
-        .bind(value)
-        .fetch_optional(db)
-        .await
-        .ok()
-        .and_then(|row| row.into_iter().next());
-    match parsed {
-        Some(Some(date)) if !date.is_empty() => date,
-        _ => fallback.to_string(),
+/// Validates an ISO date without interpolating user input into SQL.
+async fn sanitize_date(_db: &sqlx::AnyPool, raw: Option<&String>, fallback: &str) -> String {
+    match raw.and_then(|value| crate::time::normalize_date(value)) {
+        Some(date) => date,
+        None => fallback.to_string(),
     }
 }
 
@@ -449,15 +435,9 @@ async fn build_dashboard(
     raw_to: Option<&String>,
     raw_group_by: Option<&String>,
 ) -> Result<AdminTemplate, ApiError> {
-    let today: String = sqlx::query_scalar("SELECT date('now')")
-        .fetch_one(&state.db)
-        .await
-        .map_err(db_error)?;
+    let today = crate::time::today();
     let history_to = sanitize_date(&state.db, raw_to, &today).await;
-    let default_from: String = sqlx::query_scalar("SELECT date('now', '-6 days')")
-        .fetch_one(&state.db)
-        .await
-        .map_err(db_error)?;
+    let default_from = crate::time::days_ago(6);
     let history_from = sanitize_date(&state.db, raw_from, &default_from).await;
     let history_group_by = sanitize_group_by(raw_group_by);
 
@@ -473,13 +453,14 @@ async fn build_dashboard(
     .await?;
 
     let trend_rows = sqlx::query(
-        "SELECT date(created_at) AS day, COUNT(*) AS requests, \
-                COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS total_tokens, \
+        "SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS requests, \
+                COALESCE(CAST(SUM(prompt_tokens + completion_tokens) AS BIGINT), 0) AS total_tokens, \
                 COALESCE(SUM(cost), 0.0) AS cost \
          FROM request_logs \
-         WHERE date(created_at) >= date('now', '-13 days') \
+         WHERE substr(created_at, 1, 10) >= $1 \
          GROUP BY day ORDER BY day",
     )
+    .bind(crate::time::days_ago(13))
     .fetch_all(&state.db)
     .await
     .map_err(db_error)?;
@@ -634,7 +615,7 @@ async fn build_dashboard(
                     weight: t.get("weight"),
                     context_label: ctx.map(format_tokens).unwrap_or_default(),
                     context_input: ctx.map(|v| v.to_string()).unwrap_or_default(),
-                    supports_vision: t.get::<bool, _>("supports_vision"),
+                    supports_vision: t.get::<i64, _>("supports_vision") == 1,
                 }
             })
             .collect();
@@ -660,9 +641,10 @@ async fn build_dashboard(
                 c.allowed_routes, COALESCE(u.requests, 0) AS month_requests, \
                 COALESCE(u.tokens, 0) AS month_tokens, COALESCE(u.cost, 0.0) AS month_cost \
          FROM client_keys c \
-         LEFT JOIN client_key_usage u ON u.key_id = c.id AND u.period = strftime('%Y-%m', 'now') \
+         LEFT JOIN client_key_usage u ON u.key_id = c.id AND u.period = $1 \
          ORDER BY c.id",
     )
+    .bind(crate::time::month())
     .fetch_all(&state.db)
     .await
     .map_err(db_error)?;
@@ -818,7 +800,7 @@ pub async fn toggle_provider(
     Path(id): Path<i64>,
 ) -> Response {
     guarded!(state, headers);
-    let enabled: Option<i64> = sqlx::query_scalar("SELECT enabled FROM providers WHERE id = ?")
+    let enabled: Option<i64> = sqlx::query_scalar("SELECT enabled FROM providers WHERE id = $1")
         .bind(id)
         .fetch_optional(&state.db)
         .await
@@ -916,7 +898,7 @@ pub async fn toggle_route(
     Path(id): Path<i64>,
 ) -> Response {
     guarded!(state, headers);
-    let enabled: Option<i64> = sqlx::query_scalar("SELECT enabled FROM routes WHERE id = ?")
+    let enabled: Option<i64> = sqlx::query_scalar("SELECT enabled FROM routes WHERE id = $1")
         .bind(id)
         .fetch_optional(&state.db)
         .await
@@ -1030,7 +1012,7 @@ pub async fn toggle_client_key(
     Path(id): Path<i64>,
 ) -> Response {
     guarded!(state, headers);
-    let enabled: Option<i64> = sqlx::query_scalar("SELECT enabled FROM client_keys WHERE id = ?")
+    let enabled: Option<i64> = sqlx::query_scalar("SELECT enabled FROM client_keys WHERE id = $1")
         .bind(id)
         .fetch_optional(&state.db)
         .await
@@ -1267,8 +1249,7 @@ mod tests {
     use axum::http::StatusCode;
 
     async fn app_state() -> Arc<AppState> {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::db::init("sqlite::memory:").await.unwrap();
         let config = Config {
             host: "127.0.0.1".to_string(),
             port: 0,
