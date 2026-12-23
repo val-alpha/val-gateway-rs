@@ -60,8 +60,11 @@ impl Config {
 
     /// Fails fast on clearly broken configuration before the server starts.
     pub fn validate(&self) -> Result<()> {
-        if !self.database_url.starts_with("sqlite://") {
-            bail!("DATABASE_URL must be a sqlite:// URL");
+        let sqlite = self.database_url.starts_with("sqlite:");
+        let postgres = self.database_url.starts_with("postgres://")
+            || self.database_url.starts_with("postgresql://");
+        if !sqlite && !postgres {
+            bail!("DATABASE_URL must use sqlite:, postgres://, or postgresql://");
         }
         if self.admin_token.trim().len() < 16 {
             bail!("ADMIN_TOKEN must be at least 16 characters");
@@ -116,9 +119,20 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_non_sqlite_url() {
+    fn validate_accepts_sqlite_and_postgres_urls() {
         let mut config = base_config("a-very-long-admin-token");
         config.database_url = "postgres://localhost/db".to_string();
+        assert!(config.validate().is_ok());
+        config.database_url = "postgresql://localhost/db".to_string();
+        assert!(config.validate().is_ok());
+        config.database_url = "sqlite::memory:".to_string();
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_unsupported_url() {
+        let mut config = base_config("a-very-long-admin-token");
+        config.database_url = "mysql://localhost/db".to_string();
         assert!(config.validate().is_err());
     }
 }

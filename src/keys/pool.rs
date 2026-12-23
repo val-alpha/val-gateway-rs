@@ -1,5 +1,5 @@
 use rand::Rng;
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -42,13 +42,13 @@ pub fn cooldown_seconds(recent_errors: i64) -> i64 {
 /// provider's `rotation` column; cooldown state is persisted so it survives
 /// restarts.
 pub struct KeyPool {
-    db: SqlitePool,
+    db: AnyPool,
     round_robin_counters: Mutex<HashMap<i64, u64>>,
     affinity: Mutex<HashMap<String, AffinityEntry>>,
 }
 
 impl KeyPool {
-    pub fn new(db: SqlitePool) -> Self {
+    pub fn new(db: AnyPool) -> Self {
         Self {
             db,
             round_robin_counters: Mutex::new(HashMap::new()),
@@ -79,7 +79,7 @@ impl KeyPool {
         if let Some(entry) = pinned {
             if entry.provider_id == provider_id && now - entry.last_used_secs <= AFFINITY_TTL_SECS {
                 let usable: Option<PoolKey> = sqlx::query_as(
-                    "SELECT id, weight, recent_errors, cooldown_until, total_requests                      FROM api_keys WHERE id = ? AND status IN ('active', 'cooldown')",
+                    "SELECT id, weight, recent_errors, cooldown_until, total_requests                      FROM api_keys WHERE id = $1 AND status IN ('active', 'cooldown')",
                 )
                 .bind(entry.key_id)
                 .fetch_optional(&self.db)
@@ -125,7 +125,7 @@ impl KeyPool {
         let mut keys: Vec<PoolKey> = sqlx::query_as(
             "SELECT id, weight, recent_errors, cooldown_until, total_requests \
              FROM api_keys \
-             WHERE provider_id = ? AND status IN ('active', 'cooldown')",
+             WHERE provider_id = $1 AND status IN ('active', 'cooldown')",
         )
         .bind(provider_id)
         .fetch_all(&self.db)
@@ -154,7 +154,7 @@ impl KeyPool {
             "UPDATE api_keys \
              SET status = 'active', recent_errors = 0, cooldown_until = NULL, \
                  total_requests = total_requests + 1 \
-             WHERE id = ?",
+             WHERE id = $1",
         )
         .bind(key_id)
         .execute(&self.db)
@@ -164,7 +164,7 @@ impl KeyPool {
 
     /// Reports a failed call: applies escalating cooldown backoff.
     pub async fn report_failure(&self, key_id: i64) -> Result<(), sqlx::Error> {
-        let row = sqlx::query("SELECT recent_errors FROM api_keys WHERE id = ?")
+        let row = sqlx::query("SELECT recent_errors FROM api_keys WHERE id = $1")
             .bind(key_id)
             .fetch_one(&self.db)
             .await?;
@@ -173,9 +173,9 @@ impl KeyPool {
         let until = unix_now() + cooldown_seconds(recent_errors);
         sqlx::query(
             "UPDATE api_keys \
-             SET recent_errors = recent_errors + 1, cooldown_until = ?, \
+             SET recent_errors = recent_errors + 1, cooldown_until = $1, \
                  status = 'cooldown', total_errors = total_errors + 1 \
-             WHERE id = ?",
+             WHERE id = $2",
         )
         .bind(until)
         .bind(key_id)
@@ -250,8 +250,7 @@ mod tests {
     }
 
     async fn test_pool() -> KeyPool {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let db = crate::db::init("sqlite::memory:").await.unwrap();
         KeyPool::new(db)
     }
 
@@ -262,19 +261,19 @@ mod tests {
             .as_nanos();
         let result = sqlx::query(
             "INSERT INTO providers (name, adapter_type, base_url, rotation) \
-             VALUES (?, 'openai_compat', 'https://example.test/v1', ?)",
+             VALUES ($1, 'openai_compat', 'https://example.test/v1', $2) RETURNING id",
         )
         .bind(format!("prov-{rotation}-{unique}"))
         .bind(rotation)
-        .execute(&pool.db)
+        .fetch_one(&pool.db)
         .await
         .unwrap();
-        let provider_id = result.last_insert_rowid();
+        let provider_id = result.get::<i64, _>("id");
         for (label, weight) in keys {
             let _ = label;
             let encrypted = crate::crypto::encrypt(&[0u8; 32], b"sk-test").unwrap();
             sqlx::query(
-                "INSERT INTO api_keys (provider_id, encrypted_key, weight) VALUES (?, ?, ?)",
+                "INSERT INTO api_keys (provider_id, encrypted_key, weight) VALUES ($1, $2, $3)",
             )
             .bind(provider_id)
             .bind(&encrypted)
@@ -316,7 +315,7 @@ mod tests {
         let provider_id = seed_provider(&pool, "round_robin", &[("a", 1), ("b", 1)]).await;
 
         // Put key with the lowest id into a future cooldown.
-        sqlx::query("UPDATE api_keys SET status = 'cooldown', cooldown_until = ? WHERE id = (SELECT MIN(id) FROM api_keys WHERE provider_id = ?)")
+        sqlx::query("UPDATE api_keys SET status = 'cooldown', cooldown_until = $1 WHERE id = (SELECT MIN(id) FROM api_keys WHERE provider_id = $2)")
             .bind(unix_now() + 3600)
             .bind(provider_id)
             .execute(&pool.db)
@@ -339,7 +338,7 @@ mod tests {
         let provider_id = seed_provider(&pool, "round_robin", &[("a", 1)]).await;
 
         sqlx::query(
-            "UPDATE api_keys SET status = 'cooldown', cooldown_until = ? WHERE provider_id = ?",
+            "UPDATE api_keys SET status = 'cooldown', cooldown_until = $1 WHERE provider_id = $2",
         )
         .bind(unix_now() - 1)
         .bind(provider_id)
@@ -360,7 +359,7 @@ mod tests {
         let provider_id = seed_provider(&pool, "round_robin", &[("a", 1)]).await;
 
         sqlx::query(
-            "UPDATE api_keys SET status = 'cooldown', cooldown_until = ? WHERE provider_id = ?",
+            "UPDATE api_keys SET status = 'cooldown', cooldown_until = $1 WHERE provider_id = $2",
         )
         .bind(unix_now() + 3600)
         .bind(provider_id)
@@ -379,20 +378,20 @@ mod tests {
     async fn failure_applies_backoff_and_success_resets() {
         let pool = test_pool().await;
         let provider_id = seed_provider(&pool, "round_robin", &[("a", 1)]).await;
-        let key_id: i64 = sqlx::query_scalar("SELECT MIN(id) FROM api_keys WHERE provider_id = ?")
+        let key_id: i64 = sqlx::query_scalar("SELECT MIN(id) FROM api_keys WHERE provider_id = $1")
             .bind(provider_id)
             .fetch_one(&pool.db)
             .await
             .unwrap();
 
         pool.report_failure(key_id).await.unwrap();
-        let status: String = sqlx::query_scalar("SELECT status FROM api_keys WHERE id = ?")
+        let status: String = sqlx::query_scalar("SELECT status FROM api_keys WHERE id = $1")
             .bind(key_id)
             .fetch_one(&pool.db)
             .await
             .unwrap();
         let cooldown_until: Option<i64> =
-            sqlx::query_scalar("SELECT cooldown_until FROM api_keys WHERE id = ?")
+            sqlx::query_scalar("SELECT cooldown_until FROM api_keys WHERE id = $1")
                 .bind(key_id)
                 .fetch_one(&pool.db)
                 .await
@@ -402,7 +401,7 @@ mod tests {
 
         pool.report_success(key_id).await.unwrap();
         let (status, recent): (String, i64) =
-            sqlx::query_as("SELECT status, recent_errors FROM api_keys WHERE id = ?")
+            sqlx::query_as("SELECT status, recent_errors FROM api_keys WHERE id = $1")
                 .bind(key_id)
                 .fetch_one(&pool.db)
                 .await
@@ -448,7 +447,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        sqlx::query("UPDATE api_keys SET status = 'cooldown', cooldown_until = ? WHERE id = ?")
+        sqlx::query("UPDATE api_keys SET status = 'cooldown', cooldown_until = $1 WHERE id = $2")
             .bind(unix_now() + 3600)
             .bind(first.id)
             .execute(&pool.db)
@@ -500,7 +499,7 @@ mod tests {
         }
         // Round-robin with one key still returns the same key; pin a second key
         // check via direct map state instead.
-        sqlx::query("INSERT INTO api_keys (provider_id, encrypted_key, weight) VALUES (?, ?, 1)")
+        sqlx::query("INSERT INTO api_keys (provider_id, encrypted_key, weight) VALUES ($1, $2, 1)")
             .bind(provider_id)
             .bind("x")
             .execute(&pool.db)
@@ -519,12 +518,12 @@ mod tests {
     async fn least_used_prefers_untouched_key() {
         let pool = test_pool().await;
         let provider_id = seed_provider(&pool, "least_used", &[("a", 1), ("b", 1)]).await;
-        let min_id: i64 = sqlx::query_scalar("SELECT MIN(id) FROM api_keys WHERE provider_id = ?")
+        let min_id: i64 = sqlx::query_scalar("SELECT MIN(id) FROM api_keys WHERE provider_id = $1")
             .bind(provider_id)
             .fetch_one(&pool.db)
             .await
             .unwrap();
-        sqlx::query("UPDATE api_keys SET total_requests = 10 WHERE id = ?")
+        sqlx::query("UPDATE api_keys SET total_requests = 10 WHERE id = $1")
             .bind(min_id)
             .execute(&pool.db)
             .await

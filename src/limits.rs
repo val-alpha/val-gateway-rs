@@ -185,21 +185,24 @@ pub async fn enforce_limits(
         }
     }
 
-    let day_requests: i64 = sqlx::query(
-        "SELECT requests FROM client_key_usage WHERE key_id = ? AND period = strftime('%Y-%m-%d', 'now')",
-    )
-    .bind(client_key.id)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten()
-    .and_then(|row| row.try_get("requests").ok())
-    .unwrap_or(0);
+    let today = crate::time::today();
+    let month_period = crate::time::month();
+    let day_requests: i64 =
+        sqlx::query("SELECT requests FROM client_key_usage WHERE key_id = $1 AND period = $2")
+            .bind(client_key.id)
+            .bind(&today)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|row| row.try_get("requests").ok())
+            .unwrap_or(0);
 
     let month: Option<(i64, i64, f64)> = sqlx::query_as(
-        "SELECT requests, tokens, cost FROM client_key_usage WHERE key_id = ? AND period = strftime('%Y-%m', 'now')",
+        "SELECT requests, tokens, cost FROM client_key_usage WHERE key_id = $1 AND period = $2",
     )
     .bind(client_key.id)
+    .bind(&month_period)
     .fetch_optional(&state.db)
     .await
     .ok()
@@ -260,8 +263,7 @@ mod tests {
     use std::sync::Arc;
 
     async fn app_state() -> Arc<AppState> {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::db::init("sqlite::memory:").await.unwrap();
         let config = Config {
             host: "127.0.0.1".to_string(),
             port: 0,
@@ -373,7 +375,7 @@ mod tests {
     }
 
     async fn seed_client_key(state: &AppState, id: i64) {
-        sqlx::query("INSERT INTO client_keys (id, name, key_hash) VALUES (?, 'test', 'hash')")
+        sqlx::query("INSERT INTO client_keys (id, name, key_hash) VALUES ($1, 'test', 'hash')")
             .bind(id)
             .execute(&state.db)
             .await
@@ -386,8 +388,9 @@ mod tests {
         seed_client_key(&state, 1).await;
         sqlx::query(
             "INSERT INTO client_key_usage (key_id, period, requests, tokens, cost) \
-             VALUES (1, strftime('%Y-%m-%d', 'now'), 5, 0, 0)",
+             VALUES (1, $1, 5, 0, 0)",
         )
+        .bind(crate::time::today())
         .execute(&state.db)
         .await
         .unwrap();
@@ -403,8 +406,9 @@ mod tests {
         seed_client_key(&state, 1).await;
         sqlx::query(
             "INSERT INTO client_key_usage (key_id, period, requests, tokens, cost) \
-             VALUES (1, strftime('%Y-%m', 'now'), 99, 1000, 9.5)",
+             VALUES (1, $1, 99, 1000, 9.5)",
         )
+        .bind(crate::time::month())
         .execute(&state.db)
         .await
         .unwrap();

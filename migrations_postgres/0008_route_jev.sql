@@ -1,0 +1,2 @@
+ALTER TABLE routes ADD COLUMN jev_mode TEXT;
+ALTER TABLE routes ADD COLUMN jev_confidence DOUBLE PRECISION;

@@ -1,5 +1,5 @@
 use serde::Serialize;
-use sqlx::SqlitePool;
+use sqlx::AnyPool;
 
 /// A completed client request to record in `request_logs`.
 #[derive(Debug, Clone, Default)]
@@ -44,10 +44,10 @@ pub struct UsageSummaryRow {
     pub max_prompt_tokens: i64,
 }
 
-pub async fn price_of(db: &SqlitePool, model: &str) -> Result<Option<ModelPrice>, sqlx::Error> {
+pub async fn price_of(db: &AnyPool, model: &str) -> Result<Option<ModelPrice>, sqlx::Error> {
     sqlx::query_as(
         "SELECT input_per_million, output_per_million, cached_input_per_million \
-         FROM model_prices WHERE model = ?",
+         FROM model_prices WHERE model = $1",
     )
     .bind(model)
     .fetch_optional(db)
@@ -80,7 +80,7 @@ pub fn estimate_cost(
 }
 
 /// Inserts a request log row with its estimated cost. Returns the cost.
-pub async fn log_request(db: &SqlitePool, entry: &LogEntry) -> Result<f64, sqlx::Error> {
+pub async fn log_request(db: &AnyPool, entry: &LogEntry) -> Result<f64, sqlx::Error> {
     let price = price_of(db, &entry.model).await?;
     let cost = estimate_cost(
         price.as_ref(),
@@ -92,7 +92,7 @@ pub async fn log_request(db: &SqlitePool, entry: &LogEntry) -> Result<f64, sqlx:
         "INSERT INTO request_logs \
          (route, model, provider, key_id, client_key_id, prompt_tokens, completion_tokens, \
           cache_read_tokens, cost, latency_ms, status, cache_hit) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(&entry.route)
     .bind(&entry.model)
@@ -105,7 +105,7 @@ pub async fn log_request(db: &SqlitePool, entry: &LogEntry) -> Result<f64, sqlx:
     .bind(cost)
     .bind(entry.latency_ms)
     .bind(entry.status)
-    .bind(entry.cache_hit)
+    .bind(entry.cache_hit as i64)
     .execute(db)
     .await?;
     Ok(cost)
@@ -114,24 +114,24 @@ pub async fn log_request(db: &SqlitePool, entry: &LogEntry) -> Result<f64, sqlx:
 /// Accumulates one successful request into the daily and monthly usage
 /// counters of a client key (D8): periods are UTC day and month strings.
 pub async fn record_client_usage(
-    db: &SqlitePool,
+    db: &AnyPool,
     client_key_id: i64,
     prompt_tokens: u64,
     completion_tokens: u64,
     cost: f64,
 ) -> Result<(), sqlx::Error> {
     let tokens = (prompt_tokens + completion_tokens) as i64;
-    for format in ["%Y-%m-%d", "%Y-%m"] {
+    for period in [crate::time::today(), crate::time::month()] {
         sqlx::query(
             "INSERT INTO client_key_usage (key_id, period, requests, tokens, cost) \
-             VALUES (?, strftime(?, 'now'), 1, ?, ?) \
+             VALUES ($1, $2, 1, $3, $4) \
              ON CONFLICT(key_id, period) DO UPDATE SET \
                  requests = requests + 1, \
                  tokens = tokens + excluded.tokens, \
                  cost = cost + excluded.cost",
         )
         .bind(client_key_id)
-        .bind(format)
+        .bind(period)
         .bind(tokens)
         .bind(cost)
         .execute(db)
@@ -144,7 +144,7 @@ pub async fn record_client_usage(
 /// (inclusive, `YYYY-MM-DD`). Only `from`/`to` values are interpolated by the
 /// caller; the grouped column comes from this fixed whitelist.
 pub async fn summary(
-    db: &SqlitePool,
+    db: &AnyPool,
     group_by: &str,
     from: &str,
     to: &str,
@@ -158,13 +158,13 @@ pub async fn summary(
     };
     let sql = format!(
         "SELECT {expression} AS group_name, COUNT(*) AS requests, \
-                SUM(prompt_tokens) AS prompt_tokens, \
-                SUM(completion_tokens) AS completion_tokens, \
-                SUM(cache_read_tokens) AS cache_read_tokens, \
+                CAST(SUM(prompt_tokens) AS BIGINT) AS prompt_tokens, \
+                CAST(SUM(completion_tokens) AS BIGINT) AS completion_tokens, \
+                CAST(SUM(cache_read_tokens) AS BIGINT) AS cache_read_tokens, \
                 SUM(cost) AS cost, \
                 MAX(prompt_tokens) AS max_prompt_tokens \
          FROM request_logs \
-         WHERE date(created_at) BETWEEN ? AND ? \
+         WHERE substr(created_at, 1, 10) BETWEEN $1 AND $2 \
          GROUP BY {expression} \
          ORDER BY requests DESC, group_name ASC"
     );
@@ -177,7 +177,7 @@ pub async fn summary(
 
 /// The most-used models over a UTC date range, most requests first.
 pub async fn top_models(
-    db: &SqlitePool,
+    db: &AnyPool,
     from: &str,
     to: &str,
     limit: i64,
@@ -193,9 +193,8 @@ mod tests {
     use super::*;
     use sqlx::Row;
 
-    async fn db() -> SqlitePool {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    async fn db() -> AnyPool {
+        let pool = crate::db::init("sqlite::memory:").await.unwrap();
         pool
     }
 
@@ -309,7 +308,7 @@ mod tests {
     }
 
     async fn seed_log(
-        pool: &SqlitePool,
+        pool: &AnyPool,
         model: &str,
         provider: &str,
         prompt: i64,
@@ -320,7 +319,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO request_logs (route, model, provider, prompt_tokens, completion_tokens, \
              cache_read_tokens, cost, latency_ms, status, created_at) \
-             VALUES ('r', ?, ?, ?, ?, ?, ?, 10, 200, datetime('now'))",
+             VALUES ('r', $1, $2, $3, $4, $5, $6, 10, 200, $7)",
         )
         .bind(model)
         .bind(provider)
@@ -328,6 +327,7 @@ mod tests {
         .bind(completion)
         .bind(cached)
         .bind(cost)
+        .bind(crate::time::timestamp())
         .execute(pool)
         .await
         .unwrap();
@@ -361,10 +361,7 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
-        let today: String = sqlx::query_scalar("SELECT date('now')")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let today = crate::time::today();
         let rows = summary(&pool, "model", &today, &today).await.unwrap();
         assert_eq!(rows.len(), 1);
     }

@@ -16,7 +16,7 @@
 //!   storing prunes the route's expired rows; `purge` clears everything.
 
 use sha2::{Digest, Sha256};
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 use crate::providers::ChatRequest;
 
@@ -53,7 +53,7 @@ pub struct CachedResponse {
 /// route's TTL. Expiry is checked against the current TTL, so lowering a
 /// route's TTL immediately shortens its cached entries.
 pub async fn lookup(
-    db: &SqlitePool,
+    db: &AnyPool,
     key: &str,
     ttl_seconds: i64,
 ) -> Result<Option<CachedResponse>, sqlx::Error> {
@@ -62,7 +62,7 @@ pub async fn lookup(
     }
     let cutoff = crate::auth::unix_now() - ttl_seconds;
     let row = sqlx::query(
-        "SELECT model, body FROM response_cache WHERE cache_key = ? AND created_at >= ?",
+        "SELECT model, body FROM response_cache WHERE cache_key = $1 AND created_at >= $2",
     )
     .bind(key)
     .bind(cutoff)
@@ -86,7 +86,7 @@ pub struct Entry<'a> {
 /// Stores a response body and prunes the route's expired entries in the same
 /// write, which keeps the table bounded without a background job.
 pub async fn store(
-    db: &SqlitePool,
+    db: &AnyPool,
     entry: &Entry<'_>,
     model: &str,
     body: &str,
@@ -95,9 +95,16 @@ pub async fn store(
     let now = crate::auth::unix_now();
     let mut transaction = db.begin().await?;
     sqlx::query(
-        "INSERT OR REPLACE INTO response_cache \
+        "INSERT INTO response_cache \
          (cache_key, route_id, route_name, model, format, body, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         ON CONFLICT(cache_key) DO UPDATE SET \
+             route_id = excluded.route_id, \
+             route_name = excluded.route_name, \
+             model = excluded.model, \
+             format = excluded.format, \
+             body = excluded.body, \
+             created_at = excluded.created_at",
     )
     .bind(entry.key)
     .bind(entry.route_id)
@@ -108,7 +115,7 @@ pub async fn store(
     .bind(now)
     .execute(&mut *transaction)
     .await?;
-    sqlx::query("DELETE FROM response_cache WHERE route_id = ? AND created_at < ?")
+    sqlx::query("DELETE FROM response_cache WHERE route_id = $1 AND created_at < $2")
         .bind(entry.route_id)
         .bind(now - ttl_seconds)
         .execute(&mut *transaction)
@@ -118,7 +125,7 @@ pub async fn store(
 }
 
 /// Deletes every cached response; returns the number of removed entries.
-pub async fn purge(db: &SqlitePool) -> Result<u64, sqlx::Error> {
+pub async fn purge(db: &AnyPool) -> Result<u64, sqlx::Error> {
     let result = sqlx::query("DELETE FROM response_cache")
         .execute(db)
         .await?;
@@ -126,7 +133,7 @@ pub async fn purge(db: &SqlitePool) -> Result<u64, sqlx::Error> {
 }
 
 /// Number of cached responses, for the admin dashboard.
-pub async fn entry_count(db: &SqlitePool) -> Result<i64, sqlx::Error> {
+pub async fn entry_count(db: &AnyPool) -> Result<i64, sqlx::Error> {
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM response_cache")
         .fetch_one(db)
         .await?;
@@ -203,9 +210,8 @@ mod tests {
         assert!(!is_bypass(&headers));
     }
 
-    async fn pool() -> sqlx::SqlitePool {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    async fn pool() -> sqlx::AnyPool {
+        let pool = crate::db::init("sqlite::memory:").await.unwrap();
         pool
     }
 
