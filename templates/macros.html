@@ -1,23 +1,34 @@
 {# Shared Tailwind class fragments for the admin UI. #}
 
-{# Dense table header cell. #}
-{% macro th(label) %}<th class="border-b border-edge/60 px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wider text-dim">{{ label }}</th>{% endmacro %}
+{% macro th(label) %}<th scope="col" class="border-b border-edge/50 px-3 py-3 text-left font-head text-[11px] font-medium uppercase tracking-wider text-dim">{{ label }}</th>{% endmacro %}
 
-{# Form controls. #}
-{% macro label(for_id, text) %}<label for="{{ for_id }}" class="mb-1 block text-[12px] text-dim">{{ text }}</label>{% endmacro %}
+{% macro label(for_id, text) %}<label for="{{ for_id }}" class="mb-1.5 block text-xs font-medium text-dim">{{ text }}</label>{% endmacro %}
 
-{% macro input_cls() %}w-full rounded-md border border-edge/60 bg-base px-2.5 py-1.5 text-[13px] text-ink transition-colors focus:outline-none focus:ring-2 focus:ring-white/70{% endmacro %}
+{% macro input_cls() %}min-h-11 w-full rounded-xl border border-edge/50 bg-base/70 px-3 py-2 text-sm text-ink placeholder:text-dim/70 transition-colors focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25{% endmacro %}
 
-{# Status badges. #}
-{% macro badge(text) %}<span class="inline-block rounded-full bg-panel px-2 py-0.5 font-head text-[11px] text-ink">{{ text }}</span>{% endmacro %}
-{% macro badge_ok(text) %}<span class="inline-block rounded-full bg-accent/20 px-2 py-0.5 font-head text-[11px] text-accent">{{ text }}</span>{% endmacro %}
-{% macro badge_off(text) %}<span class="inline-block rounded-full bg-panel px-2 py-0.5 font-head text-[11px] text-dim">{{ text }}</span>{% endmacro %}
-{% macro badge_warn(text) %}<span class="inline-block rounded-full bg-warn/20 px-2 py-0.5 font-head text-[11px] text-warn">{{ text }}</span>{% endmacro %}
+{% macro badge(text) %}<span class="inline-flex items-center rounded-lg border border-edge/40 bg-panel/70 px-2 py-1 font-head text-[11px] text-ink">{{ text }}</span>{% endmacro %}
+{% macro badge_ok(text) %}<span class="inline-flex items-center rounded-lg border border-accent/25 bg-accent/10 px-2 py-1 font-head text-[11px] font-medium text-accent">{{ text }}</span>{% endmacro %}
+{% macro badge_off(text) %}<span class="inline-flex items-center rounded-lg border border-edge/40 bg-panel/60 px-2 py-1 font-head text-[11px] text-dim">{{ text }}</span>{% endmacro %}
+{% macro badge_warn(text) %}<span class="inline-flex items-center rounded-lg border border-warn/25 bg-warn/10 px-2 py-1 font-head text-[11px] font-medium text-warn">{{ text }}</span>{% endmacro %}
 
-{# Buttons. #}
-{% macro btn_primary(text) %}<button type="submit" class="rounded-md bg-accent px-3 py-1.5 text-[13px] font-medium text-base transition-colors hover:bg-accent/80">{{ text }}</button>{% endmacro %}
-{% macro btn_save(text) %}<button type="submit" class="rounded-md bg-accent px-2.5 py-1 text-[12px] font-medium text-base transition-colors hover:bg-accent/80">{{ text }}</button>{% endmacro %}
-{% macro edit_summary() %}<summary class="cursor-pointer text-[12px] text-dim transition-colors hover:text-ink">Edit</summary>{% endmacro %}
-{% macro btn_toggle(enabled) %}<button type="submit" class="rounded-md border border-edge/60 px-2.5 py-1 text-[12px] text-dim transition-colors hover:border-dim hover:text-ink">{% if enabled %}Disable{% else %}Enable{% endif %}</button>{% endmacro %}
-{% macro btn_delete(text) %}<button type="submit" class="rounded-md border border-danger/40 px-2.5 py-1 text-[12px] text-danger transition-colors hover:bg-danger/10">{{ text }}</button>{% endmacro %}
-{% macro btn_delete_tiny(aria) %}<button type="submit" aria-label="{{ aria }}" class="rounded border border-danger/40 px-1.5 text-[11px] leading-5 text-danger transition-colors hover:bg-danger/10">x</button>{% endmacro %}
+{% macro btn_primary(text) %}<button type="submit" class="min-h-11 rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-on-accent shadow-lift transition-all hover:brightness-110 active:translate-y-px">{{ text }}</button>{% endmacro %}
+{% macro btn_save(text) %}<button type="submit" class="min-h-11 rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-on-accent transition-all hover:brightness-110 active:translate-y-px">{{ text }}</button>{% endmacro %}
+{% macro edit_summary() %}<summary class="inline-flex min-h-11 cursor-pointer items-center rounded-xl px-2 text-sm font-medium text-dim transition-colors hover:text-ink">Edit</summary>{% endmacro %}
+{% macro btn_toggle(enabled) %}<button type="submit" class="min-h-11 rounded-xl border border-edge/50 px-3 py-2 text-sm font-medium text-dim transition-colors hover:border-accent hover:text-accent">{% if enabled %}Disable{% else %}Enable{% endif %}</button>{% endmacro %}
+{% macro btn_delete(text) %}<button type="submit" class="inline-flex min-h-11 items-center gap-2 rounded-xl border border-danger/35 px-3 py-2 text-sm font-medium text-danger transition-colors hover:bg-danger/10 active:translate-y-px"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M3 6h18"></path><path d="M8 6V4h8v2"></path><path d="M19 6l-1 14H6L5 6"></path><path d="M10 11v5M14 11v5"></path></svg>{{ text }}</button>{% endmacro %}
+{% macro btn_delete_tiny(aria) %}<button type="submit" aria-label="{{ aria }}" title="{{ aria }}" class="inline-flex min-h-11 min-w-11 items-center justify-center rounded-xl border border-danger/35 text-danger transition-colors hover:bg-danger/10"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M3 6h18"></path><path d="M8 6V4h8v2"></path><path d="M19 6l-1 14H6L5 6"></path><path d="M10 11v5M14 11v5"></path></svg></button>{% endmacro %}
+
+{% macro theme_switch() %}
+<div class="inline-flex flex-wrap items-center gap-1 rounded-xl border border-edge/50 bg-card/85 p-1 shadow-sm" role="group" aria-label="Color theme">
+  <span class="px-2 font-head text-[10px] uppercase tracking-wider text-dim">Theme</span>
+  <button type="button" data-theme-choice="default" aria-label="Default theme" aria-pressed="false" title="Follow system theme" class="inline-flex min-h-11 items-center gap-2 rounded-lg border border-transparent px-3 py-2 text-xs font-medium text-dim transition-colors hover:text-ink">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg><span class="hidden sm:inline">Default</span>
+  </button>
+  <button type="button" data-theme-choice="light" aria-label="Light theme" aria-pressed="false" title="Light theme" class="inline-flex min-h-11 items-center gap-2 rounded-lg border border-transparent px-3 py-2 text-xs font-medium text-dim transition-colors hover:text-ink">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path></svg><span class="hidden sm:inline">Light</span>
+  </button>
+  <button type="button" data-theme-choice="dark" aria-label="Dark theme" aria-pressed="false" title="Dark theme" class="inline-flex min-h-11 items-center gap-2 rounded-lg border border-transparent px-3 py-2 text-xs font-medium text-dim transition-colors hover:text-ink">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8Z"></path></svg><span class="hidden sm:inline">Dark</span>
+  </button>
+</div>
+{% endmacro %}

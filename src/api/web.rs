@@ -1355,6 +1355,10 @@ mod tests {
         assert!(html.contains("alias"));
         assert!(html.contains("be brief"));
         assert!(html.contains("Usage today"));
+        assert!(html.contains("three.module.js"));
+        assert!(html.contains("data-theme-choice=\"dark\""));
+        assert!(html.contains("Route combos"));
+        assert!(html.contains("data-confirm=\"Delete route combo"));
     }
 
     #[tokio::test]

@@ -1,12 +1,17 @@
 {% extends "base.html" %}
+{% import "macros.html" as ui %}
 {% block title %}Client key created - val-gateway-rs{% endblock %}
 {% block content %}
-  <main class="flex min-h-screen items-center justify-center px-4">
-    <div class="w-full max-w-sm rounded-lg border border-edge/60 bg-card p-6">
-      <h1 class="font-head text-lg font-semibold tracking-tight">Client key created</h1>
-      <p class="mt-1 text-sm text-dim">Copy the key for <strong>{{ name }}</strong> now. It is stored only as a hash and cannot be shown again.</p>
-      <code class="mt-3 block select-all break-all rounded-md border border-edge/40 bg-panel/60 px-2.5 py-2 font-head text-[12px] text-accent">{{ key }}</code>
-      <a href="/admin/ui" class="mt-4 inline-block rounded-md border border-edge/60 px-3 py-1.5 text-[13px] text-dim transition-colors hover:border-dim hover:text-ink">Back to dashboard</a>
+  <main class="flex min-h-screen items-center justify-center px-4 py-10">
+    <div class="w-full max-w-md">
+      <div class="mb-4 flex justify-end">{{ ui::theme_switch() }}</div>
+      <section class="panel-enter rounded-3xl border border-edge/50 bg-card/90 p-6 shadow-panel sm:p-8">
+        <p class="font-head text-[10px] uppercase tracking-[0.22em] text-accent">Key ready</p>
+        <h1 class="mt-2 font-head text-xl font-semibold tracking-tight">Client key created</h1>
+        <p class="mt-3 text-sm text-dim">Copy the key for <strong class="text-ink">{{ name }}</strong> now. It is stored only as a hash and cannot be shown again.</p>
+        <code class="mt-4 block select-all break-all rounded-xl border border-accent/25 bg-accent/10 px-3 py-3 font-head text-xs text-accent">{{ key }}</code>
+        <a href="/admin/ui" class="mt-6 inline-flex min-h-11 items-center rounded-xl border border-edge/50 px-4 py-2 text-sm font-medium text-dim transition-colors hover:border-accent hover:text-accent">Back to dashboard</a>
+      </section>
     </div>
   </main>
 {% endblock %}

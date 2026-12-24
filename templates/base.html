@@ -1,44 +1,332 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="default">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>{% block title %}Val Gateway{% endblock %}</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600;700&family=Fira+Sans:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  <script>
+    (function () {
+      try {
+        const mode = localStorage.getItem('val-gateway-theme') || 'default';
+        const dark = mode === 'dark' || (mode === 'default' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.classList.toggle('dark', dark);
+        document.documentElement.dataset.theme = mode;
+      } catch (error) {
+        document.documentElement.classList.toggle('dark', window.matchMedia('(prefers-color-scheme: dark)').matches);
+      }
+    }());
+  </script>
   <script src="https://cdn.tailwindcss.com"></script>
   <script>
     tailwind.config = {
+      darkMode: 'class',
       theme: {
         extend: {
           colors: {
-            base: '#0F172A',
-            card: '#1B2336',
-            panel: '#272F42',
-            edge: '#475569',
-            ink: '#F8FAFC',
-            dim: '#94A3B8',
-            accent: '#22C55E',
-            danger: '#EF4444',
-            warn: '#F59E0B',
+            base: 'rgb(var(--color-base) / <alpha-value>)',
+            card: 'rgb(var(--color-card) / <alpha-value>)',
+            panel: 'rgb(var(--color-panel) / <alpha-value>)',
+            edge: 'rgb(var(--color-edge) / <alpha-value>)',
+            ink: 'rgb(var(--color-ink) / <alpha-value>)',
+            dim: 'rgb(var(--color-dim) / <alpha-value>)',
+            accent: 'rgb(var(--color-accent) / <alpha-value>)',
+            'on-accent': 'rgb(var(--color-on-accent) / <alpha-value>)',
+            secondary: 'rgb(var(--color-secondary) / <alpha-value>)',
+            danger: 'rgb(var(--color-danger) / <alpha-value>)',
+            'on-danger': 'rgb(var(--color-on-danger) / <alpha-value>)',
+            warn: 'rgb(var(--color-warn) / <alpha-value>)',
           },
           fontFamily: {
             head: ['"Fira Code"', 'ui-monospace', 'SFMono-Regular', 'Menlo', 'monospace'],
             body: ['"Fira Sans"', 'system-ui', '-apple-system', '"Segoe UI"', 'Roboto', 'sans-serif'],
+          },
+          boxShadow: {
+            panel: '0 18px 50px -24px rgb(15 23 42 / 0.28)',
+            lift: '0 12px 30px -16px rgb(15 23 42 / 0.35)',
           },
         },
       },
     };
   </script>
   <style>
-    @media (prefers-reduced-motion: no-preference) {
-      .brand-glow { text-shadow: 0 0 10px rgba(34, 197, 94, 0.35); }
+    :root {
+      color-scheme: light;
+      --color-base: 244 247 251;
+      --color-card: 255 255 255;
+      --color-panel: 234 241 248;
+      --color-edge: 100 116 139;
+      --color-ink: 15 23 42;
+      --color-dim: 71 85 105;
+      --color-accent: 14 116 144;
+      --color-on-accent: 255 255 255;
+      --color-secondary: 109 40 217;
+      --color-danger: 185 28 28;
+      --color-on-danger: 255 255 255;
+      --color-warn: 161 98 7;
     }
-    ::selection { background: rgba(34, 197, 94, 0.3); }
+    html.dark {
+      color-scheme: dark;
+      --color-base: 8 13 24;
+      --color-card: 16 24 39;
+      --color-panel: 24 36 56;
+      --color-edge: 100 116 139;
+      --color-ink: 241 245 249;
+      --color-dim: 167 180 200;
+      --color-accent: 34 211 238;
+      --color-on-accent: 8 47 73;
+      --color-secondary: 167 139 250;
+      --color-danger: 248 113 113;
+      --color-on-danger: 69 10 10;
+      --color-warn: 251 191 36;
+    }
+    html { scroll-behavior: smooth; }
+    body {
+      background-image:
+        radial-gradient(circle at 12% 8%, rgb(var(--color-accent) / 0.09), transparent 28rem),
+        radial-gradient(circle at 88% 20%, rgb(var(--color-secondary) / 0.08), transparent 32rem);
+    }
+    .scene-canvas {
+      position: fixed;
+      inset: 0;
+      z-index: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      opacity: 0.62;
+    }
+    .data-table { min-width: 720px; }
+    .table-scroll { max-width: 100%; overflow-x: auto; }
+    .table-scroll::-webkit-scrollbar { height: 8px; }
+    .table-scroll::-webkit-scrollbar-thumb { background: rgb(var(--color-edge) / 0.55); border-radius: 999px; }
+    button, [role="button"], summary { cursor: pointer; }
+    button:disabled { cursor: not-allowed; opacity: 0.5; }
+    :focus-visible { outline: 2px solid rgb(var(--color-accent)); outline-offset: 3px; }
+    [data-theme-choice][aria-pressed="true"] {
+      border-color: transparent;
+      background: rgb(var(--color-accent));
+      color: rgb(var(--color-on-accent));
+    }
+    ::selection { background: rgb(var(--color-accent) / 0.28); }
+    dialog::backdrop { background: rgb(2 6 23 / 0.72); backdrop-filter: blur(4px); }
+    @media (max-width: 640px) {
+      .data-table { min-width: 640px; }
+    }
+    @keyframes panel-in {
+      from { opacity: 0; transform: translateY(8px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      button, a, summary {
+        transition-property: color, background-color, border-color, box-shadow, transform, opacity;
+        transition-duration: 180ms;
+        transition-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
+      }
+      button:active, summary:active { transform: translateY(1px) scale(0.99); }
+      .panel-enter { animation: panel-in 320ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        scroll-behavior: auto !important;
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
   </style>
 </head>
-<body class="min-h-screen bg-base text-ink font-body text-[15px] leading-relaxed antialiased">
-  {% block content %}{% endblock %}
+<body class="min-h-screen bg-base font-body text-[15px] leading-relaxed text-ink antialiased">
+  <canvas id="gateway-scene" class="scene-canvas" aria-hidden="true"></canvas>
+  <div id="app-content" class="relative z-10">
+    {% block content %}{% endblock %}
+  </div>
+
+  <dialog id="confirm-dialog" class="w-[calc(100%-2rem)] max-w-md rounded-2xl border border-edge/60 bg-card p-0 text-ink shadow-panel" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+    <div class="p-6">
+      <div class="mb-4 flex h-11 w-11 items-center justify-center rounded-xl bg-danger/10 text-danger" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="h-6 w-6">
+          <path d="M12 9v4"></path><path d="M12 17h.01"></path>
+          <path d="M10.3 3.7 2.6 17a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 3.7a2 2 0 0 0-3.4 0Z"></path>
+        </svg>
+      </div>
+      <h2 id="confirm-title" class="font-head text-lg font-semibold">Confirm destructive action</h2>
+      <p id="confirm-message" class="mt-2 text-sm text-dim"></p>
+      <div class="mt-6 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+        <button type="button" data-dialog-cancel class="min-h-11 rounded-xl border border-edge/60 px-4 py-2 text-sm font-medium text-dim transition-colors hover:border-ink hover:text-ink">Keep it</button>
+        <button type="button" data-dialog-confirm class="min-h-11 rounded-xl bg-danger px-4 py-2 text-sm font-semibold text-on-danger transition-opacity hover:opacity-85">Delete</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script>
+    (function () {
+      const storageKey = 'val-gateway-theme';
+      const media = window.matchMedia('(prefers-color-scheme: dark)');
+      let currentMode = document.documentElement.dataset.theme || 'default';
+
+      function applyTheme(mode, persist) {
+        currentMode = mode;
+        const dark = mode === 'dark' || (mode === 'default' && media.matches);
+        document.documentElement.classList.toggle('dark', dark);
+        document.documentElement.dataset.theme = mode;
+        document.querySelectorAll('[data-theme-choice]').forEach((button) => {
+          button.setAttribute('aria-pressed', String(button.dataset.themeChoice === mode));
+        });
+        if (persist) {
+          try { localStorage.setItem(storageKey, mode); } catch (error) { /* Storage can be unavailable. */ }
+        }
+        window.dispatchEvent(new CustomEvent('val-theme-change', { detail: { mode, dark } }));
+      }
+
+      document.querySelectorAll('[data-theme-choice]').forEach((button) => {
+        button.addEventListener('click', () => applyTheme(button.dataset.themeChoice, true));
+      });
+      media.addEventListener('change', () => {
+        if (currentMode === 'default') applyTheme('default', false);
+      });
+      applyTheme(currentMode, false);
+    }());
+
+    (function () {
+      const dialog = document.getElementById('confirm-dialog');
+      const message = document.getElementById('confirm-message');
+      const cancel = dialog && dialog.querySelector('[data-dialog-cancel]');
+      const confirm = dialog && dialog.querySelector('[data-dialog-confirm]');
+      let pendingForm = null;
+
+      document.addEventListener('submit', (event) => {
+        const form = event.target;
+        if (!(form instanceof HTMLFormElement) || !form.matches('form[data-confirm]')) return;
+        if (form.dataset.confirmed === 'true') {
+          delete form.dataset.confirmed;
+          return;
+        }
+        event.preventDefault();
+        const text = form.dataset.confirm || 'Delete this item? This action cannot be undone.';
+        if (!dialog || typeof dialog.showModal !== 'function') {
+          if (window.confirm(text)) {
+            form.dataset.confirmed = 'true';
+            form.requestSubmit();
+          }
+          return;
+        }
+        pendingForm = form;
+        message.textContent = text + ' This action cannot be undone.';
+        dialog.showModal();
+      });
+
+      if (cancel) cancel.addEventListener('click', () => dialog.close('cancel'));
+      if (confirm) confirm.addEventListener('click', () => {
+        const form = pendingForm;
+        dialog.close('confirm');
+        if (form) {
+          form.dataset.confirmed = 'true';
+          form.requestSubmit();
+        }
+      });
+      if (dialog) dialog.addEventListener('close', () => { pendingForm = null; });
+    }());
+  </script>
+
+  <script type="module">
+    const canvas = document.getElementById('gateway-scene');
+    const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+    let noMotion = motionQuery.matches;
+
+    if (canvas) {
+      try {
+        const THREE = await import('https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js');
+        const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
+        renderer.setClearColor(0x000000, 0);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 100);
+        camera.position.z = 6;
+
+        const dark = () => document.documentElement.classList.contains('dark');
+        const meshMaterial = new THREE.MeshBasicMaterial({
+          color: dark() ? 0x22d3ee : 0x0e7490,
+          wireframe: true,
+          transparent: true,
+          opacity: 0.16,
+        });
+        const mesh = new THREE.Mesh(new THREE.IcosahedronGeometry(1.55, 1), meshMaterial);
+        mesh.position.set(2.4, 0.2, -1.5);
+        scene.add(mesh);
+
+        const count = 90;
+        const positions = new Float32Array(count * 3);
+        for (let index = 0; index < count; index += 1) {
+          positions[index * 3] = (Math.random() - 0.5) * 12;
+          positions[index * 3 + 1] = (Math.random() - 0.5) * 7;
+          positions[index * 3 + 2] = (Math.random() - 0.5) * 5 - 2;
+        }
+        const pointsGeometry = new THREE.BufferGeometry();
+        pointsGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        const pointsMaterial = new THREE.PointsMaterial({
+          color: dark() ? 0xa78bfa : 0x6d28d9,
+          size: 0.025,
+          transparent: true,
+          opacity: 0.42,
+        });
+        const points = new THREE.Points(pointsGeometry, pointsMaterial);
+        scene.add(points);
+
+        function resize() {
+          const width = window.innerWidth;
+          const height = window.innerHeight;
+          renderer.setSize(width, height, false);
+          camera.aspect = width / Math.max(height, 1);
+          camera.updateProjectionMatrix();
+          renderer.render(scene, camera);
+        }
+        function render() { renderer.render(scene, camera); }
+        let frame = 0;
+        function animate() {
+          frame = 0;
+          if (noMotion || document.hidden) { render(); return; }
+          mesh.rotation.y += 0.0018;
+          mesh.rotation.x += 0.0007;
+          points.rotation.y -= 0.0006;
+          render();
+          frame = requestAnimationFrame(animate);
+        }
+        function start() {
+          if (!frame && !noMotion && !document.hidden) frame = requestAnimationFrame(animate);
+        }
+        function syncMotion() {
+          noMotion = motionQuery.matches;
+          canvas.dataset.motion = noMotion ? 'reduced' : 'animated';
+          if (noMotion) {
+            if (frame) cancelAnimationFrame(frame);
+            frame = 0;
+            render();
+          } else start();
+        }
+        motionQuery.addEventListener('change', syncMotion);
+        document.addEventListener('visibilitychange', () => {
+          if (document.hidden && frame) cancelAnimationFrame(frame);
+          frame = 0;
+          if (!document.hidden) start();
+        });
+        window.addEventListener('val-theme-change', (event) => {
+          meshMaterial.color.set(event.detail.dark ? 0x22d3ee : 0x0e7490);
+          pointsMaterial.color.set(event.detail.dark ? 0xa78bfa : 0x6d28d9);
+          render();
+        });
+        window.addEventListener('resize', resize);
+        resize();
+        canvas.dataset.engine = 'three-js';
+        syncMotion();
+        start();
+      } catch (error) {
+        canvas.dataset.engine = 'unavailable';
+      }
+    }
+  </script>
 </body>
 </html>
